@@ -65,19 +65,37 @@ Useful flags:
 
 #### Installer Walkthrough
 
-**1. Interactive preflight, configuration, and plan preview (`./install.py`)**
+**Interactive preflight, configuration, and plan preview (`./install.py`)**
 
 ![Interactive installer setup](docs/screenshots/install-interactive.png)
 
-**2. Private vault creation, Tier-3 backfill, MCP/privacy rule/sidecar registration, and summary**
-
-![Installer execution and summary](docs/screenshots/install-complete.png)
-
-**3. Health check (`./install.py --doctor`)**
-
-![Installer doctor health check](docs/screenshots/install-doctor.png)
+| Execution & Summary (`./install.py --yes`) | Health Check (`./install.py --doctor`) |
+| :---: | :---: |
+| ![Installer execution and summary](docs/screenshots/install-complete.png) | ![Installer doctor health check](docs/screenshots/install-doctor.png) |
 
 *(Prefer a minimal vault-only setup without Antigravity integrations? You can still run `./scripts/init-vault.sh` directly.)*
+
+## Localhost Web Console (btop TUI)
+
+Inspect your private vault, live hybrid search, open loops, 2D PCA vector space, pipeline telemetry, and SQLite/daemon logs in a browser — pure Python stdlib, 100% offline, and strictly bound to `127.0.0.1` (with `Host` header validation and per-session CSRF tokens):
+
+```bash
+python3 scripts/memory_web.py --demo --open   # Try it immediately with canned demo data
+python3 scripts/memory_web.py --open          # Inspect your own private vault (127.0.0.1:8765)
+python3 scripts/memory_web.py --stop          # Stop any running web console instance
+```
+
+**`[1] CONSOLE` — Live hybrid search, topic allocation, guardrails, and engine parameters**
+
+![Web Console overview and hybrid search](docs/screenshots/web-console.png)
+
+| `[2] VECTOR SPACE` — 2D PCA & Exact 768D Neighbors | `[3] VAULT` — Markdown Browser & Reader |
+| :---: | :---: |
+| ![2D PCA vector space](docs/screenshots/web-vectors.png) | ![Vault Markdown browser](docs/screenshots/web-vault.png) |
+| **`[4] PIPELINE` — 3-Tier Telemetry & Ingest Histogram** | **`[5] LOGS & SQL` — Live SQLite Table & Daemon Logs** |
+| ![3-tier pipeline telemetry](docs/screenshots/web-pipeline.png) | ![SQLite table and daemon logs](docs/screenshots/web-logs.png) |
+
+*(Click any screenshot to view full Retina resolution.)*
 
 ## Optional: Private Machine-to-Machine Sync Over SSH (No Cloud / No GitHub)
 

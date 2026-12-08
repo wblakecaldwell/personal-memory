@@ -1,0 +1,8 @@
+{
+  "conversations": {
+    "demo-conv-beacon-wal": 42,
+    "demo-conv-papertrail-rss": 28,
+    "demo-conv-homelab-wg": 19,
+    "demo-conv-sourdough-crumb": 15
+  }
+}
