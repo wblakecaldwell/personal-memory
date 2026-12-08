@@ -63,17 +63,9 @@ Useful flags:
 ./install.py --doctor    # Verify vault, permissions, Ollama, MCP, rule, and sidecar health
 ```
 
-#### Installer Walkthrough
-
-**Interactive preflight, configuration, and plan preview (`./install.py`)**
-
 ![Interactive installer setup](docs/screenshots/install-interactive.png)
 
-| Execution & Summary (`./install.py --yes`) | Health Check (`./install.py --doctor`) |
-| :---: | :---: |
-| ![Installer execution and summary](docs/screenshots/install-complete.png) | ![Installer doctor health check](docs/screenshots/install-doctor.png) |
-
-*(Prefer a minimal vault-only setup without Antigravity integrations? You can still run `./scripts/init-vault.sh` directly.)*
+> See **[docs/installer.md](docs/installer.md)** for a full walkthrough, re-run/upgrade behavior, CLI flags, and `--doctor` health checks. *(Prefer a minimal vault-only setup without Antigravity integrations? You can still run `./scripts/init-vault.sh` directly.)*
 
 ## Localhost Web Console (btop TUI)
 
@@ -85,17 +77,9 @@ python3 scripts/memory_web.py --open          # Inspect your own private vault (
 python3 scripts/memory_web.py --stop          # Stop any running web console instance
 ```
 
-**`[1] CONSOLE` — Live hybrid search, topic allocation, guardrails, and engine parameters**
-
 ![Web Console overview and hybrid search](docs/screenshots/web-console.png)
 
-| `[2] VECTOR SPACE` — 2D PCA & Exact 768D Neighbors | `[3] VAULT` — Markdown Browser & Reader |
-| :---: | :---: |
-| ![2D PCA vector space](docs/screenshots/web-vectors.png) | ![Vault Markdown browser](docs/screenshots/web-vault.png) |
-| **`[4] PIPELINE` — 3-Tier Telemetry & Ingest Histogram** | **`[5] LOGS & SQL` — Live SQLite Table & Daemon Logs** |
-| ![3-tier pipeline telemetry](docs/screenshots/web-pipeline.png) | ![SQLite table and daemon logs](docs/screenshots/web-logs.png) |
-
-*(Click any screenshot to view full Retina resolution.)*
+> See **[docs/web-console.md](docs/web-console.md)** for a full walkthrough of all 5 tabs (Console, Vector Space, Vault, Pipeline, Logs & SQL), keyboard shortcuts, and security guardrails.
 
 ## Optional: Private Machine-to-Machine Sync Over SSH (No Cloud / No GitHub)
 
