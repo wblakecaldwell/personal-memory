@@ -1,0 +1,16 @@
+# Personal Memory Vault — Hot Rules (Tier 1)
+
+This private vault (`~/.local/share/private-memory-vault`) is your persistent personal memory and proactive-agent HQ.
+
+## Memory Recall Rule
+Whenever a past decision, project status, interest, open loop, or previous brief comes up, call `memory_search` (via the `personal-memory` MCP server) or read the relevant `memory/*.md` file before answering.
+
+## Memory Files (Tier 2 Source of Truth)
+- `memory/log.md` — Reverse-chronological dated log (`## YYYY-MM-DD`).
+- `memory/projects.md` — Active projects, architecture decisions, and current status.
+- `memory/interests.md` — Topics, tools, people, and ideas to watch (plus already-seen items).
+- `memory/open-loops.md` — Active goals, loose ends, and follow-ups.
+- `memory/briefs/` — Daily and weekly digests written by proactive scheduled agents.
+
+## Privacy Boundary
+- Never copy personal details, private notes, or memory contents into external or public repositories, unit tests, docs, or commits.

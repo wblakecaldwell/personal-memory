@@ -1,0 +1,72 @@
+# personal-memory
+
+Local-first personal memory maintained by AI agents — a 3-tier Markdown vault, hybrid SQLite FTS5 + local Ollama vector search via MCP, a watermarked background consolidator sidecar, and optional private Mac-to-Mac Git-over-SSH sync.
+
+Zero pip/npm dependencies (pure Python 3.12 stdlib + local Ollama `nomic-embed-text`).
+
+## Code vs. Private Vault Split
+
+**Your memories never live inside this code repository.** This repo contains only the reusable engine, templates, and tests. Personal data, config, and runtime state live in standard XDG directories outside `~/Projects/`:
+
+| Role | Default Path | Versioned? | Sync / Scope |
+| --- | --- | --- | --- |
+| **Engine (this repo)** | `~/Projects/personal-memory/` | Git (GitHub) | Public or private code repo; zero personal data |
+| **Per-machine config** | `~/.config/personal-memory/config.env` | Never | Local only (`chmod 600`) |
+| **Private memory vault** | `~/.local/share/private-memory-vault/` | Git (SSH only) | Pure Markdown + `AGENTS.md`; `pre-push` hook blocks GitHub/GitLab/Bitbucket |
+| **Unversioned runtime state** | `~/.local/state/private-memory-vault/` | Never | Per-host `vectors.db`, `watermark.json`, and daemon logs |
+
+### Built-in Guardrails
+- `scripts/memory_config.py` refuses to run if `MEMORY_VAULT` or `MEMORY_STATE` resolves inside the engine repository.
+- Vault operations require a `.memory-vault` marker file so scripts cannot accidentally index or commit an unrelated folder.
+- `scripts/init-vault.sh` installs a local `.git/hooks/pre-push` hook inside `~/.local/share/private-memory-vault/` that rejects pushes to public Git hosts (`github.com`, `gitlab.com`, `bitbucket.org`).
+
+## Architecture (3 Tiers)
+
+1. **Tier 1 — Hot Rules (`AGENTS.md` in vault):** Always-loaded preferences, environment context, and recall rules.
+2. **Tier 2 — Markdown Source of Truth (`memory/*.md` in vault):**
+   - `memory/log.md` — reverse-chronological dated milestones (`## YYYY-MM-DD`, merged with `merge=union`)
+   - `memory/projects.md` — active projects, stacks, and status
+   - `memory/interests.md` — active topics and already-seen items
+   - `memory/open-loops.md` — active TODOs (`- [x]` items are skipped and removed items are auto-archived in Tier 3)
+   - `memory/briefs/` — digests written by proactive scheduled agents
+3. **Tier 3 — Hybrid Vector + FTS5 Store (`~/.local/state/private-memory-vault/vectors.db`):**
+   - Local Ollama `nomic-embed-text` embeddings (no cloud API keys on disk) + SQLite FTS5 + recency decay parsed from `## YYYY-MM-DD` headings.
+   - Exposed via stdio JSON-RPC 2.0 MCP server (`scripts/memory_mcp.py`: `memory_search`, `memory_add`, `memory_condense`, `memory_stats`).
+   - Automatically kept in sync with Tier 2 Markdown by `scripts/memory-consolidator.py` (4h transcript sweep + 15s Markdown watcher).
+
+## Quick Start
+
+### 1. Prerequisites
+- Python 3.12+
+- [Ollama](https://ollama.com/) running locally (`ollama pull nomic-embed-text`)
+
+### 2. Clone & Initialize Your Private Vault
+```bash
+git clone https://github.com/wblakecaldwell/personal-memory.git ~/Projects/personal-memory
+cd ~/Projects/personal-memory
+./scripts/init-vault.sh
+```
+
+`init-vault.sh` creates `~/.config/personal-memory/config.env`, seeds `~/.local/share/private-memory-vault/` with starter Markdown templates and the GitHub-blocking `pre-push` hook, creates `~/.local/state/private-memory-vault/`, runs the initial `backfill`, and prints the MCP config snippet to paste into your agent's `mcp_config.json`.
+
+### 3. Enable the Consolidator Sidecar (Optional)
+Copy `templates/sidecar.json.example` (updating paths to your local Python and engine path) into `~/.gemini/config/sidecars/memory-consolidator/sidecar.json` to run the 4-hour transcript sweep + 15-second Markdown watcher automatically.
+
+## Optional: Private Mac-to-Mac Sync Over SSH (No Cloud / No GitHub)
+
+If you run an always-on secondary Mac (e.g., a spare MacBook or Mac mini) for scheduled proactive agents:
+
+1. Clone this public engine repo on the secondary Mac at `~/Projects/personal-memory`.
+2. From your primary Mac, run:
+   ```bash
+   ./scripts/setup-ssh-origin.sh user@secondary-mac.local
+   ```
+   This creates a private bare Git repo on the secondary Mac (`~/.local/share/private-memory-vault.git`), pushes your vault over SSH, clones its working copy, pulls `nomic-embed-text`, registers the MCP server, and installs a 15-minute `launchd` sync agent.
+
+## Running Tests
+
+The test suite uses only Python's standard library (`unittest`), runs completely offline in temporary directories, and never touches your live vault or Ollama:
+
+```bash
+python3 -m unittest discover -s tests -v
+```

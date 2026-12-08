@@ -1,0 +1,11 @@
+# Safety net: runtime state belongs in ~/.local/state/private-memory-vault, never here
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.log
+*.env
+.env*
+.watermark.json
+watermark.json

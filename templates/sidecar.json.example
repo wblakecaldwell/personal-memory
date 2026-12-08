@@ -1,0 +1,11 @@
+{
+  "display_name": "Watermarked Memory Consolidator",
+  "description": "Startup catch-up + 4h transcript sweep via Flash + 15s markdown watcher with local backfill and private SSH Git sync.",
+  "command": "/opt/homebrew/bin/python3.12",
+  "args": [
+    "-u",
+    "__ENGINE_ROOT__/scripts/memory-consolidator.py",
+    "--daemon"
+  ],
+  "restart_policy": "always"
+}

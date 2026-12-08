@@ -1,0 +1,15 @@
+# OS & Python
+.DS_Store
+__pycache__/
+*.pyc
+*.log
+
+# Local disposable state & secrets (never belong in this engine repo)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.env
+.env*
+.watermark.json
+/memory/

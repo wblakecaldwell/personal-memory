@@ -1,0 +1,6 @@
+# Personal Memory Privacy Guardrail
+
+- The `personal-memory` MCP server (`memory_search`, `memory_add`, `memory_condense`, `memory_stats`) reads the user's private personal memory vault in `__VAULT_DIR__`.
+- **Do not call `memory_search` automatically** when working inside external or public repositories unless the user explicitly asks to check personal memory.
+- **Never write** personal details, private notes, credentials, hostnames, or content retrieved from `personal-memory` into code, unit tests, fixtures, documentation, comments, or git commits inside any external or public repository.
+- Automatic memory recall applies only inside `__VAULT_DIR__` and other private workspaces that explicitly include a Memory Recall Rule in their `AGENTS.md`.

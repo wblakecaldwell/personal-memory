@@ -1,0 +1,2 @@
+# Union-merge append-only dated memory logs across machines without manual conflicts
+memory/log.md merge=union
