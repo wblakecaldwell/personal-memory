@@ -5,10 +5,12 @@
 ## Quick Usage
 
 ```bash
-./install.py             # Interactive guided setup (or repair/update on re-run)
-./install.py --dry-run   # Preview every action without touching disk
-./install.py --yes       # Non-interactive install using defaults/flags
-./install.py --doctor    # Verify vault, permissions, Ollama, MCP, rule, and sidecar health
+./install.py                               # Interactive guided setup (or repair/update on re-run)
+./install.py --dry-run                     # Preview every action without touching disk
+./install.py --yes                         # Non-interactive install using defaults/flags
+./install.py --yes --web-console sidecar   # Also install always-on web console sidecar (127.0.0.1:8787)
+./install.py --yes --web-console launchd   # Or install as a macOS launchd LaunchAgent
+./install.py --doctor                      # Verify vault, permissions, Ollama, MCP, rule, sidecar, and web console
 ```
 
 ## What It Sets Up
@@ -28,7 +30,9 @@
    - **MCP server**: merges `personal-memory` into `~/.gemini/config/mcp_config.json` without clobbering sibling servers.
    - **Privacy rule**: renders `~/.gemini/config/rules/memory_privacy.md` with your resolved vault path.
    - **Consolidator sidecar**: writes `~/.gemini/config/sidecars/memory-consolidator/sidecar.json` pointing to your detected Python 3.12 binary and engine path.
-5. **Optional machine-to-machine Git-over-SSH sync**
+5. **Optional always-on localhost web console (`127.0.0.1` only)**
+   - Choose `none` (on-demand CLI, default), `sidecar` (`~/.gemini/config/sidecars/memory-web/sidecar.json`, macOS & Linux), or `launchd` (`~/Library/LaunchAgents/com.<user>.personal-memory-web.plist`, macOS) with a configurable loopback port (default `8787`).
+6. **Optional machine-to-machine Git-over-SSH sync**
    - Optionally runs `scripts/setup-ssh-origin.sh` against a secondary always-on Linux or macOS host.
 
 ## Walkthrough
@@ -72,6 +76,9 @@ Run `./install.py --doctor` (or `--status`) anytime to audit permissions (`0600`
 | `--skip-ollama` | Skip pulling the Ollama embedding model |
 | `--skip-backfill` | Skip initial Tier-3 `backfill` and watermark initialization |
 | `--no-mcp` / `--no-rule` / `--no-sidecar` | Skip individual Antigravity integrations |
+| `--web-console {none,sidecar,launchd}` | Optional always-on localhost web console (`sidecar` for macOS/Linux, `launchd` for macOS; default: `none`) |
+| `--web-port PORT` | Loopback port (`127.0.0.1`) for the always-on web console (default: `8787`) |
+| `--launch-agents-dir PATH` | Override macOS `LaunchAgents` directory (useful for testing) |
 | `--ssh-target USER@HOST` | Configure private Git-over-SSH sync to a secondary machine |
 | `--no-color` | Disable ANSI colors (also respected automatically via `NO_COLOR`) |
 

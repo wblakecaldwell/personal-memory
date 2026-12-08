@@ -9,7 +9,8 @@ Sets up:
   4. Antigravity MCP server registration (~/.gemini/config/mcp_config.json)
   5. Global public-repo privacy rule (~/.gemini/config/rules/memory_privacy.md)
   6. Antigravity consolidator sidecar (~/.gemini/config/sidecars/memory-consolidator/sidecar.json)
-  7. Optional private machine-to-machine Git-over-SSH sync
+  7. Optional localhost web console (Antigravity sidecar or macOS launchd LaunchAgent, 127.0.0.1 only)
+  8. Optional private machine-to-machine Git-over-SSH sync
 
 Pure Python 3.12+ standard library. Safe to re-run (idempotent).
 """
@@ -20,6 +21,7 @@ import argparse
 import getpass
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -315,6 +317,9 @@ class InstallPlan:
     install_mcp: bool = True
     install_privacy_rule: bool = True
     install_sidecar: bool = True
+    web_console_mode: str = "none"  # "none" | "sidecar" | "launchd"
+    web_port: int = 8787
+    launch_agents_dir: Path | None = None
     ssh_target: str = ""
     dry_run: bool = False
 
@@ -329,6 +334,19 @@ class InstallPlan:
     @property
     def sidecar_config_path(self) -> Path:
         return self.gemini_dir / "sidecars" / "memory-consolidator" / "sidecar.json"
+
+    @property
+    def web_sidecar_config_path(self) -> Path:
+        return self.gemini_dir / "sidecars" / "memory-web" / "sidecar.json"
+
+    @property
+    def web_launchd_label(self) -> str:
+        return f"com.{getpass.getuser()}.personal-memory-web"
+
+    @property
+    def web_launchd_plist_path(self) -> Path:
+        base = self.launch_agents_dir or (Path.home() / "Library" / "LaunchAgents")
+        return base / f"{self.web_launchd_label}.plist"
 
 
 def detect_python_bin() -> str:
@@ -430,6 +448,50 @@ def build_sidecar_config(plan: InstallPlan) -> dict[str, Any]:
     return data
 
 
+def build_web_sidecar_config(plan: InstallPlan) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "display_name": "Personal Memory Web Console",
+        "description": f"Localhost-only btop TUI dashboard for personal-memory (http://127.0.0.1:{plan.web_port}/).",
+        "command": plan.python_bin,
+        "args": [
+            "-u",
+            str(plan.engine_root / "scripts" / "memory_web.py"),
+            "--port",
+            str(plan.web_port),
+        ],
+        "restart_policy": "always",
+    }
+    default_cfg = (Path.home() / ".config" / "personal-memory" / "config.env").resolve()
+    if plan.config_file.resolve() != default_cfg:
+        data["env"] = {"MEMORY_CONFIG_FILE": str(plan.config_file)}
+    return data
+
+
+def build_web_launchd_plist(plan: InstallPlan) -> bytes:
+    env_vars: dict[str, str] = {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    }
+    default_cfg = (Path.home() / ".config" / "personal-memory" / "config.env").resolve()
+    if plan.config_file.resolve() != default_cfg:
+        env_vars["MEMORY_CONFIG_FILE"] = str(plan.config_file)
+    plist_obj: dict[str, Any] = {
+        "Label": plan.web_launchd_label,
+        "ProgramArguments": [
+            plan.python_bin,
+            "-u",
+            str(plan.engine_root / "scripts" / "memory_web.py"),
+            "--port",
+            str(plan.web_port),
+        ],
+        "EnvironmentVariables": env_vars,
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(plan.state_dir / "logs" / "web.out.log"),
+        "StandardErrorPath": str(plan.state_dir / "logs" / "web.err.log"),
+    }
+    return plistlib.dumps(plist_obj)
+
+
 def render_privacy_rule(plan: InstallPlan) -> str:
     template_path = plan.engine_root / "templates" / "memory_privacy.md.example"
     raw = template_path.read_text(encoding="utf-8")
@@ -513,6 +575,7 @@ def run_preflight(ui: UI, plan: InstallPlan) -> dict[str, Any]:
 def detect_existing_install(plan: InstallPlan) -> dict[str, Any]:
     expected_mcp = str(plan.engine_root / "scripts" / "memory_mcp.py")
     expected_sidecar = str(plan.engine_root / "scripts" / "memory-consolidator.py")
+    expected_web = str(plan.engine_root / "scripts" / "memory_web.py")
 
     mcp_installed = False
     mcp_stale = False
@@ -549,6 +612,25 @@ def detect_existing_install(plan: InstallPlan) -> dict[str, Any]:
         if res.returncode == 0:
             ssh_origin = res.stdout.strip()
 
+    web_mode = "none"
+    web_stale = False
+    if plan.web_sidecar_config_path.exists():
+        web_mode = "sidecar"
+        try:
+            wsc = json.loads(plan.web_sidecar_config_path.read_text(encoding="utf-8"))
+            args = wsc.get("args") or []
+            web_stale = expected_web not in args
+        except (json.JSONDecodeError, OSError):
+            web_stale = True
+    elif plan.web_launchd_plist_path.exists():
+        web_mode = "launchd"
+        try:
+            pl = plistlib.loads(plan.web_launchd_plist_path.read_bytes())
+            args = pl.get("ProgramArguments") or []
+            web_stale = expected_web not in args
+        except Exception:
+            web_stale = True
+
     vault_exists = (plan.vault_dir / memory_config.VAULT_MARKER).exists()
     state_exists = (plan.state_dir / "vectors.db").exists() or plan.state_dir.exists()
     config_exists = plan.config_file.exists()
@@ -565,6 +647,8 @@ def detect_existing_install(plan: InstallPlan) -> dict[str, Any]:
         "rule": rule_exists,
         "sidecar": sidecar_installed,
         "sidecar_stale": sidecar_stale,
+        "web_mode": web_mode,
+        "web_stale": web_stale,
         "ssh_origin": ssh_origin,
     }
 
@@ -589,6 +673,14 @@ def print_current_config(ui: UI, plan: InstallPlan, existing: dict[str, Any]) ->
         ("MCP server", item_badge(existing["mcp"], _abbrev_home(plan.mcp_config_path), stale=existing["mcp_stale"])),
         ("Privacy rule", item_badge(existing["rule"], _abbrev_home(plan.privacy_rule_path))),
         ("Sidecar daemon", item_badge(existing["sidecar"], _abbrev_home(plan.sidecar_config_path), stale=existing["sidecar_stale"])),
+        (
+            "Web console",
+            item_badge(
+                existing["web_mode"] != "none",
+                f"{existing['web_mode']} · 127.0.0.1:{plan.web_port}" if existing["web_mode"] != "none" else "on-demand CLI",
+                stale=existing["web_stale"],
+            ),
+        ),
         ("SSH sync", item_badge(bool(existing["ssh_origin"]), existing["ssh_origin"] or "not configured")),
     ]
     ui.panel("Current Configuration", rows, border="cyan")
@@ -705,6 +797,28 @@ def configure_interactive(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -
         hint=(f"current · {_abbrev_home(plan.sidecar_config_path)}" if existing["sidecar"] else _abbrev_home(plan.sidecar_config_path)),
     )
 
+    web_choices = [
+        ("none", "On-demand only (run scripts/memory_web.py --open when needed)"),
+        ("sidecar", "Always-on via Antigravity sidecar (macOS & Linux, 127.0.0.1 only)"),
+        ("launchd", "Always-on via macOS launchd LaunchAgent (survives reboots, 127.0.0.1 only)"),
+    ]
+    cur_web = existing["web_mode"] if existing["web_mode"] != "none" else plan.web_console_mode
+    web_default_idx = {"none": 0, "sidecar": 1, "launchd": 2}.get(cur_web, 0)
+    plan.web_console_mode = ui.prompt_choice(
+        "Localhost web console (btop TUI, 127.0.0.1)",
+        web_choices,
+        default_idx=web_default_idx,
+        default_label="current" if existing["web_mode"] != "none" else "default",
+    )
+    if plan.web_console_mode != "none":
+        port_raw = ui.prompt_text("Web console loopback port (127.0.0.1)", str(plan.web_port))
+        try:
+            parsed_port = int(port_raw)
+            if 1024 <= parsed_port <= 65535:
+                plan.web_port = parsed_port
+        except ValueError:
+            pass
+
     ssh_hint = f"current · {existing['ssh_origin']}" if existing["ssh_origin"] else "optional secondary always-on machine"
     setup_ssh = ui.prompt_bool(
         "Update private Git-over-SSH sync?" if existing["ssh_origin"] else "Configure private Git-over-SSH sync now?",
@@ -742,6 +856,14 @@ def print_plan_summary(ui: UI, plan: InstallPlan) -> None:
         ("MCP server", badge(plan.install_mcp, _abbrev_home(plan.mcp_config_path), is_existing=existing["mcp"])),
         ("Privacy rule", badge(plan.install_privacy_rule, _abbrev_home(plan.privacy_rule_path), is_existing=existing["rule"])),
         ("Sidecar daemon", badge(plan.install_sidecar, _abbrev_home(plan.sidecar_config_path), is_existing=existing["sidecar"])),
+        (
+            "Web console",
+            badge(
+                plan.web_console_mode != "none",
+                f"{plan.web_console_mode} · http://127.0.0.1:{plan.web_port}/" if plan.web_console_mode != "none" else "",
+                is_existing=existing["web_mode"] == plan.web_console_mode and plan.web_console_mode != "none",
+            ),
+        ),
         ("SSH sync", badge(bool(plan.ssh_target), plan.ssh_target)),
     ]
     ui.panel("Installation Plan", rows, border="accent")
@@ -966,7 +1088,43 @@ def execute_install(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> dict
         ui.skip("Antigravity consolidator sidecar", "skipped")
         results["sidecar"] = "skipped"
 
-    # 6d. Optional machine-to-machine SSH sync
+    # 6d. Optional Localhost Web Console (Sidecar or macOS launchd)
+    if plan.web_console_mode == "sidecar":
+        wsc_path = plan.web_sidecar_config_path
+        if plan.dry_run:
+            ui.skip(f"Would install web console sidecar (127.0.0.1:{plan.web_port})", _abbrev_home(wsc_path))
+            results["web"] = "dry-run"
+        else:
+            _atomic_write_text(wsc_path, json.dumps(build_web_sidecar_config(plan), indent=2) + "\n")
+            ui.ok(f"Installed web console sidecar (http://127.0.0.1:{plan.web_port}/)", _abbrev_home(wsc_path))
+            results["web"] = f"sidecar:{plan.web_port}"
+    elif plan.web_console_mode == "launchd":
+        plist_path = plan.web_launchd_plist_path
+        if plan.dry_run:
+            ui.skip(f"Would install web console launchd agent (127.0.0.1:{plan.web_port})", _abbrev_home(plist_path))
+            results["web"] = "dry-run"
+        else:
+            plist_path.parent.mkdir(parents=True, exist_ok=True)
+            plist_bytes = build_web_launchd_plist(plan)
+            tmp = plist_path.with_name(plist_path.name + ".tmp")
+            tmp.write_bytes(plist_bytes)
+            tmp.replace(plist_path)
+            is_real_launch_dir = (
+                sys.platform == "darwin"
+                and plist_path.parent.resolve() == (Path.home() / "Library" / "LaunchAgents").resolve()
+                and shutil.which("launchctl") is not None
+            )
+            if is_real_launch_dir:
+                uid = os.getuid()
+                subprocess.run(["launchctl", "bootout", f"gui/{uid}/{plan.web_launchd_label}"], capture_output=True)
+                subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], capture_output=True)
+            ui.ok(f"Installed web console launchd agent (http://127.0.0.1:{plan.web_port}/)", _abbrev_home(plist_path))
+            results["web"] = f"launchd:{plan.web_port}"
+    else:
+        ui.skip("Always-on web console", "on-demand via scripts/memory_web.py")
+        results["web"] = "on-demand"
+
+    # 6e. Optional machine-to-machine SSH sync
     if plan.ssh_target:
         if plan.dry_run:
             ui.skip("Would configure Git-over-SSH sync", plan.ssh_target)
@@ -1063,6 +1221,26 @@ def run_doctor(ui: UI, plan: InstallPlan) -> int:
             sc_detail = "invalid JSON"
     check("Sidecar daemon", sc_ok, sc_detail)
 
+    # Optional Web Console
+    if plan.web_sidecar_config_path.exists():
+        try:
+            wsc = json.loads(plan.web_sidecar_config_path.read_text(encoding="utf-8"))
+            wargs = wsc.get("args") or []
+            w_ok = any(Path(a).exists() for a in wargs if isinstance(a, str) and a.endswith("memory_web.py"))
+            check("Web console", w_ok, "sidecar configured & runnable" if w_ok else "sidecar script path missing")
+        except json.JSONDecodeError:
+            check("Web console", False, "sidecar invalid JSON")
+    elif plan.web_launchd_plist_path.exists():
+        try:
+            pl = plistlib.loads(plan.web_launchd_plist_path.read_bytes())
+            wargs = pl.get("ProgramArguments") or []
+            w_ok = any(Path(a).exists() for a in wargs if isinstance(a, str) and a.endswith("memory_web.py"))
+            check("Web console", w_ok, "launchd agent configured & runnable" if w_ok else "launchd script path missing")
+        except Exception:
+            check("Web console", False, "launchd plist unreadable")
+    else:
+        check("Web console", True, "on-demand (python3 scripts/memory_web.py --open)")
+
     ui.panel("personal-memory Health Check", rows, border="green" if issues == 0 else "yellow")
     ui.write()
     if issues == 0:
@@ -1094,6 +1272,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-mcp", action="store_true", help="Skip MCP server registration")
     parser.add_argument("--no-rule", action="store_true", help="Skip global privacy rule installation")
     parser.add_argument("--no-sidecar", action="store_true", help="Skip Antigravity sidecar installation")
+    parser.add_argument(
+        "--web-console",
+        choices=("none", "sidecar", "launchd"),
+        default="none",
+        help="Optional always-on localhost web console (default: none / on-demand)",
+    )
+    parser.add_argument("--web-port", type=int, default=8787, help="Loopback port for web console (default: 8787)")
+    parser.add_argument("--launch-agents-dir", default=None, help="Override macOS LaunchAgents directory")
     parser.add_argument("--ssh-target", default="", help="Optional secondary machine SSH target (user@host)")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
     return parser.parse_args(argv)
@@ -1134,6 +1320,9 @@ def main(argv: list[str] | None = None) -> int:
         install_mcp=not args.no_mcp,
         install_privacy_rule=not args.no_rule,
         install_sidecar=not args.no_sidecar,
+        web_console_mode=args.web_console,
+        web_port=args.web_port,
+        launch_agents_dir=Path(os.path.expandvars(args.launch_agents_dir)).expanduser() if args.launch_agents_dir else None,
         ssh_target=args.ssh_target,
         dry_run=args.dry_run,
     )
@@ -1176,13 +1365,18 @@ def main(argv: list[str] | None = None) -> int:
         ("MCP server", f"{ui.green(results.get('mcp', ''))}  {ui.dim(_abbrev_home(plan.mcp_config_path))}"),
         ("Privacy rule", f"{ui.green(results.get('rule', ''))}  {ui.dim(_abbrev_home(plan.privacy_rule_path))}"),
         ("Sidecar", f"{ui.green(results.get('sidecar', ''))}  {ui.dim(_abbrev_home(plan.sidecar_config_path))}"),
+        ("Web console", f"{ui.cyan(results.get('web', ''))}  {ui.dim(f'http://127.0.0.1:{plan.web_port}/' if plan.web_console_mode != 'none' else 'python3 scripts/memory_web.py --open')}"),
     ]
     ui.panel("Installation Complete" if not plan.dry_run else "Dry Run Complete", summary_rows, border="green")
     ui.write()
     if not plan.dry_run:
         ui.info("Next steps:")
         ui.info("  1. Restart Antigravity (or reload MCP/Sidecars) to activate personal-memory & the sidecar.")
-        ui.info("  2. Run ./install.py --doctor anytime to verify health & permissions.")
+        if plan.web_console_mode != "none":
+            ui.info(f"  2. Open http://127.0.0.1:{plan.web_port}/ for the localhost btop TUI web console.")
+        else:
+            ui.info("  2. Launch the localhost web console anytime: python3 scripts/memory_web.py --open")
+        ui.info("  3. Run ./install.py --doctor anytime to verify health & permissions.")
     ui.write()
     return 0
 

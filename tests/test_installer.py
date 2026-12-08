@@ -278,6 +278,73 @@ class InstallerTestCase(unittest.TestCase):
             self.assertIn("current  ", out)
             self.assertIn("update  ", out)
 
+    def test_web_console_sidecar_and_launchd_install(self) -> None:
+        import io
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vault = root / "vault"
+            state = root / "state"
+            cfg = root / "config" / "config.env"
+            gemini = root / "gemini"
+            launch_dir = root / "LaunchAgents"
+
+            # 1) Sidecar mode
+            plan_sc = install.InstallPlan(
+                engine_root=ENGINE_ROOT,
+                python_bin=sys.executable,
+                config_file=cfg,
+                vault_dir=vault,
+                state_dir=state,
+                gemini_dir=gemini,
+                install_ollama_model=False,
+                run_backfill=False,
+                web_console_mode="sidecar",
+                web_port=8791,
+            )
+            install.execute_install(
+                install.UI(color=False, stream=io.StringIO()),
+                plan_sc,
+                {"ollama_bin": None, "ollama_running": False, "ollama_models": []},
+            )
+            wsc = json.loads(plan_sc.web_sidecar_config_path.read_text(encoding="utf-8"))
+            self.assertEqual(wsc["command"], sys.executable)
+            self.assertIn(str(ENGINE_ROOT / "scripts" / "memory_web.py"), wsc["args"])
+            self.assertIn("8791", wsc["args"])
+            self.assertEqual(wsc["env"]["MEMORY_CONFIG_FILE"], str(cfg))
+
+            # 2) launchd mode
+            plan_ld = install.InstallPlan(
+                engine_root=ENGINE_ROOT,
+                python_bin=sys.executable,
+                config_file=cfg,
+                vault_dir=vault,
+                state_dir=state,
+                gemini_dir=gemini,
+                launch_agents_dir=launch_dir,
+                install_ollama_model=False,
+                run_backfill=False,
+                web_console_mode="launchd",
+                web_port=8792,
+            )
+            install.execute_install(
+                install.UI(color=False, stream=io.StringIO()),
+                plan_ld,
+                {"ollama_bin": None, "ollama_running": False, "ollama_models": []},
+            )
+            self.assertTrue(plan_ld.web_launchd_plist_path.exists())
+            pl = plistlib.loads(plan_ld.web_launchd_plist_path.read_bytes())
+            self.assertEqual(pl["Label"], plan_ld.web_launchd_label)
+            self.assertIn(str(ENGINE_ROOT / "scripts" / "memory_web.py"), pl["ProgramArguments"])
+            self.assertIn("8792", pl["ProgramArguments"])
+            self.assertEqual(pl["EnvironmentVariables"]["MEMORY_CONFIG_FILE"], str(cfg))
+
+            # Doctor passes with vectors.db present
+            (state / "vectors.db").touch()
+            with mock.patch.object(install, "check_ollama_models", return_value=(True, ["nomic-embed-text:latest"])):
+                self.assertEqual(install.run_doctor(install.UI(color=False, stream=io.StringIO()), plan_ld), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

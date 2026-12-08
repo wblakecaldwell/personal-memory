@@ -12,6 +12,13 @@ python3 scripts/memory_web.py --status        # Check whether a web console inst
 python3 scripts/memory_web.py --stop          # Gracefully stop any running web console instance
 ```
 
+To run the web console automatically in the background instead of on-demand, configure it via [`install.py`](installer.md):
+
+```bash
+./install.py --yes --web-console sidecar --web-port 8787   # Antigravity sidecar (macOS & Linux)
+./install.py --yes --web-console launchd --web-port 8787   # macOS launchd LaunchAgent
+```
+
 ### Demo Mode (`--demo`)
 `--demo` copies the canned fixtures in [`demo/`](../demo/) into an ephemeral temporary directory outside the repository, initializes a private Git repo with the `pre-push` hook, and indexes them with local Ollama `nomic-embed-text` (automatically falling back to deterministic offline embeddings if Ollama is not running). If port `8765` is busy, `--demo` automatically selects a free loopback port. The temporary directory is deleted on exit and your real vault is never touched.
 

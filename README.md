@@ -54,13 +54,16 @@ cd ~/Projects/personal-memory
 - Registers the `personal-memory` MCP server in `~/.gemini/config/mcp_config.json` (merging cleanly with existing servers).
 - Installs the global public-repo privacy rule in `~/.gemini/config/rules/memory_privacy.md`.
 - Installs the Antigravity consolidator sidecar in `~/.gemini/config/sidecars/memory-consolidator/sidecar.json` (4h transcript sweep + 15s Markdown watcher).
+- Optionally installs the always-on localhost web console (`--web-console sidecar` for macOS/Linux or `--web-console launchd` on macOS, strictly bound to `127.0.0.1`).
 - Optionally configures private machine-to-machine Git-over-SSH sync.
 
 Useful flags:
 ```bash
-./install.py --dry-run   # Preview every change without touching disk
-./install.py --yes       # Non-interactive install with defaults
-./install.py --doctor    # Verify vault, permissions, Ollama, MCP, rule, and sidecar health
+./install.py --dry-run                       # Preview every change without touching disk
+./install.py --yes                           # Non-interactive install with defaults
+./install.py --yes --web-console sidecar     # Also install always-on web console sidecar (127.0.0.1:8787)
+./install.py --yes --web-console launchd     # Or as a macOS launchd LaunchAgent (survives reboots)
+./install.py --doctor                        # Verify vault, permissions, Ollama, MCP, rule, sidecar, and web console
 ```
 
 ![Interactive installer setup](docs/screenshots/install-interactive.png)
