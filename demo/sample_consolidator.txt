@@ -1,0 +1,11 @@
+[2026-12-07 06:00:04] [memory-consolidator] daemon started (watch=15s, sweep=4h, quiet_settle=120s)
+[2026-12-07 06:00:24] [memory-consolidator] startup catch-up: 0 new transcript deltas
+[2026-12-07 08:15:11] [memory-consolidator] markdown change detected: memory/briefs/2026-12-07-morning-brief.md
+[2026-12-07 08:15:14] [memory-consolidator] backfill complete: inserted=4, updated=1, unchanged=21, archived=0
+[2026-12-07 08:15:15] [memory-consolidator] committed local memory changes
+[2026-12-07 08:15:16] [memory-consolidator] pushed memory sync to origin/main
+[2026-12-07 10:00:24] [memory-consolidator] sweep complete: 1 conversation(s) settled, watermarked 1 conversation(s)
+[2026-12-07 14:00:24] [memory-consolidator] sweep complete: 0 new transcript deltas
+[2026-12-07 18:00:24] [memory-consolidator] markdown change detected: memory/log.md
+[2026-12-07 18:00:27] [memory-consolidator] backfill complete: inserted=2, updated=0, unchanged=25, archived=0
+[2026-12-07 18:00:28] [memory-consolidator] pushed memory sync to origin/main

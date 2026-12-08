@@ -1,0 +1,1984 @@
+#!/usr/bin/env python3
+"""
+Localhost-Only Technical Web Dashboard (btop TUI) for personal-memory.
+
+Pure Python 3.12 stdlib (zero pip/npm dependencies, 100% offline HTML/CSS/JS).
+Reads private vault and runtime state dynamically via memory_config.py and memory_store.py.
+
+Security guardrails:
+- Hardcoded loopback bind (127.0.0.1 only)
+- Strict Host header validation (blocks DNS rebinding)
+- Per-session CSRF token on all POST endpoints
+- Strict vault-relative path validation on file reads (no traversal, no .git)
+
+Usage:
+    python3 scripts/memory_web.py [--port 8765] [--open]
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import errno
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import memory_config  # noqa: E402
+import memory_store  # noqa: E402
+
+LOOPBACK_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+START_TIME = time.time()
+
+# Simple in-memory cache for PCA projection keyed by (db_mtime_ns, count, topic)
+_PCA_CACHE: dict[tuple[int, int, str], dict[str, Any]] = {}
+
+
+def _is_allowed_host(host_header: str, port: int) -> bool:
+    if not host_header:
+        return False
+    h = host_header.strip().lower()
+    allowed = {
+        "127.0.0.1",
+        f"127.0.0.1:{port}",
+        "localhost",
+        f"localhost:{port}",
+        "[::1]",
+        f"[::1]:{port}",
+    }
+    return h in allowed
+
+
+def _octal_mode(path: Path) -> str | None:
+    try:
+        return oct(path.stat().st_mode & 0o777).replace("0o", "0")
+    except OSError:
+        return None
+
+
+def _git_info(vault_dir: Path) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "is_git": (vault_dir / ".git").exists(),
+        "head": None,
+        "branch": None,
+        "remote": None,
+        "dirty_files": 0,
+    }
+    if not info["is_git"]:
+        return info
+
+    def _run_git(args: list[str]) -> str:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(vault_dir), *args],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return proc.stdout.strip() if proc.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    info["head"] = _run_git(["rev-parse", "--short", "HEAD"]) or None
+    info["branch"] = _run_git(["rev-parse", "--abbrev-ref", "HEAD"]) or None
+    info["remote"] = _run_git(["remote", "get-url", "origin"]) or None
+    status_out = _run_git(["status", "--porcelain"])
+    info["dirty_files"] = len([ln for ln in status_out.splitlines() if ln.strip()]) if status_out else 0
+    return info
+
+
+def _read_watermark(watermark_path: Path) -> dict[str, Any]:
+    if not watermark_path.exists():
+        return {"exists": False, "conversations": 0, "updated_at": None}
+    try:
+        data = json.loads(watermark_path.read_text(encoding="utf-8"))
+        conv = data.get("conversations", {}) if isinstance(data, dict) else {}
+        mtime = watermark_path.stat().st_mtime
+        return {
+            "exists": True,
+            "conversations": len(conv) if isinstance(conv, dict) else 0,
+            "updated_at": datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    except Exception:
+        return {"exists": True, "conversations": 0, "updated_at": None}
+
+
+def _activity_14d(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    today = datetime.date.today()
+    counts: dict[str, int] = {}
+    for i in range(13, -1, -1):
+        d = today - datetime.timedelta(days=i)
+        counts[d.isoformat()] = 0
+    cutoff = time.time() - 14 * 86400
+    rows = conn.execute(
+        "SELECT updated_at FROM memories WHERE archived = 0 AND updated_at >= ?",
+        (cutoff,),
+    ).fetchall()
+    for r in rows:
+        day = datetime.date.fromtimestamp(float(r["updated_at"])).isoformat()
+        if day in counts:
+            counts[day] += 1
+    return [{"date": k, "count": v} for k, v in counts.items()]
+
+
+def build_overview(port: int) -> dict[str, Any]:
+    paths = memory_config.resolve_paths()
+    stats = memory_store.get_stats()
+    conn = memory_store.get_conn(paths.db_path)
+    try:
+        journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        page_count = conn.execute("PRAGMA page_count;").fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size;").fetchone()[0]
+        sample = conn.execute("SELECT embedding FROM memories WHERE archived = 0 LIMIT 1").fetchone()
+        embed_dim = len(memory_store._unpack_vec(sample["embedding"])) if sample else 0
+        activity = _activity_14d(conn)
+    finally:
+        conn.close()
+
+    open_loops = parse_open_loops(paths)
+    open_count = sum(1 for item in open_loops if not item["done"])
+
+    return {
+        "stats": stats,
+        "open_loops_open": open_count,
+        "open_loops_total": len(open_loops),
+        "db_meta": {
+            "journal_mode": str(journal_mode).upper(),
+            "page_count": int(page_count),
+            "page_size": int(page_size),
+            "embedding_dim": embed_dim,
+        },
+        "git": _git_info(paths.vault_dir),
+        "watermark": _read_watermark(paths.watermark_path),
+        "activity_14d": activity,
+        "guardrails": {
+            "loopback_only": True,
+            "host_check": True,
+            "csrf_enabled": True,
+            "vault_marker": (paths.vault_dir / memory_config.VAULT_MARKER).exists(),
+            "pre_push_hook": (paths.vault_dir / ".git" / "hooks" / "pre-push").exists(),
+            "vault_mode": _octal_mode(paths.vault_dir),
+            "config_mode": _octal_mode(paths.config_file),
+            "state_mode": _octal_mode(paths.state_dir),
+        },
+        "paths": {
+            "config_file": str(paths.config_file),
+            "vault_dir": str(paths.vault_dir),
+            "state_dir": str(paths.state_dir),
+            "db_path": str(paths.db_path),
+            "logs_dir": str(paths.logs_dir),
+        },
+        "server": {
+            "bind": f"{LOOPBACK_HOST}:{port}",
+            "pid": os.getpid(),
+            "uptime_sec": int(time.time() - START_TIME),
+        },
+    }
+
+
+def list_atoms(*, topic: str | None = None, archived: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+    paths = memory_config.resolve_paths()
+    conn = memory_store.get_conn(paths.db_path)
+    now = time.time()
+    try:
+        where = ["archived = ?"]
+        params: list[Any] = [1 if archived else 0]
+        if topic and topic != "all":
+            where.append("topic = ?")
+            params.append(topic.strip().lower())
+        sql = (
+            "SELECT id, text, topic, source, created_at, updated_at, access_count, merge_count, archived "
+            f"FROM memories WHERE {' AND '.join(where)} ORDER BY updated_at DESC, id DESC LIMIT ?"
+        )
+        params.append(max(1, min(int(limit), 1000)))
+        rows = conn.execute(sql, tuple(params)).fetchall()
+        out = []
+        for r in rows:
+            age_days = max(0.0, (now - float(r["updated_at"])) / 86400.0)
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "topic": r["topic"],
+                    "source": r["source"],
+                    "text": r["text"],
+                    "merge_count": int(r["merge_count"]),
+                    "access_count": int(r["access_count"]),
+                    "archived": bool(r["archived"]),
+                    "age_days": round(age_days, 1),
+                    "updated_at": datetime.datetime.fromtimestamp(float(r["updated_at"])).strftime("%Y-%m-%d %H:%M"),
+                }
+            )
+        return out
+    finally:
+        conn.close()
+
+
+def _fallback_lexical_search(query: str, k: int, topic: str | None) -> list[dict[str, Any]]:
+    paths = memory_config.resolve_paths()
+    conn = memory_store.get_conn(paths.db_path)
+    now = time.time()
+    try:
+        fts_q = memory_store._sanitize_fts_query(query)
+        matched_ids: list[int] = []
+        if fts_q:
+            try:
+                matched_ids = [
+                    int(r["rowid"])
+                    for r in conn.execute(
+                        "SELECT rowid FROM memories_fts WHERE memories_fts MATCH ? LIMIT 200",
+                        (fts_q,),
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError:
+                matched_ids = []
+
+        if matched_ids:
+            placeholders = ",".join("?" for _ in matched_ids)
+            sql = f"SELECT id, text, topic, source, updated_at, merge_count FROM memories WHERE archived = 0 AND id IN ({placeholders})"
+            params: list[Any] = list(matched_ids)
+            if topic:
+                sql += " AND topic = ?"
+                params.append(topic.strip().lower())
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        else:
+            sql = "SELECT id, text, topic, source, updated_at, merge_count FROM memories WHERE archived = 0 AND text LIKE ?"
+            params = [f"%{query}%"]
+            if topic:
+                sql += " AND topic = ?"
+                params.append(topic.strip().lower())
+            rows = conn.execute(sql, tuple(params)).fetchall()
+
+        results = []
+        for r in rows[: max(1, k)]:
+            age_days = max(0.0, (now - float(r["updated_at"])) / 86400.0)
+            results.append(
+                {
+                    "id": int(r["id"]),
+                    "score": 0.5,
+                    "cosine": 0.0,
+                    "fts5_hit": int(r["id"]) in matched_ids,
+                    "age_days": round(age_days, 1),
+                    "topic": r["topic"],
+                    "source": r["source"],
+                    "merge_count": int(r["merge_count"]),
+                    "text": r["text"],
+                }
+            )
+        return results
+    finally:
+        conn.close()
+
+
+def run_search(query: str, *, k: int = 12, topic: str | None = None) -> dict[str, Any]:
+    clean_q = query.strip()
+    clean_topic = None if not topic or topic == "all" else topic.strip().lower()
+    t0 = time.perf_counter()
+    if not clean_q:
+        atoms = list_atoms(topic=clean_topic, archived=0, limit=k)
+        return {
+            "query": "",
+            "mode": "recent",
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+            "hits": [
+                {
+                    "id": a["id"],
+                    "score": 0.0,
+                    "cosine": 0.0,
+                    "fts5_hit": False,
+                    "age_days": a["age_days"],
+                    "topic": a["topic"],
+                    "source": a["source"],
+                    "merge_count": a["merge_count"],
+                    "text": a["text"],
+                }
+                for a in atoms
+            ],
+        }
+
+    try:
+        hits = memory_store.search_memories(clean_q, k=k, topic=clean_topic)
+        elapsed = round((time.perf_counter() - t0) * 1000, 2)
+        return {"query": clean_q, "mode": "hybrid", "latency_ms": elapsed, "hits": hits}
+    except Exception as exc:
+        hits = _fallback_lexical_search(clean_q, k=k, topic=clean_topic)
+        elapsed = round((time.perf_counter() - t0) * 1000, 2)
+        return {
+            "query": clean_q,
+            "mode": "fts_fallback",
+            "warning": str(exc),
+            "latency_ms": elapsed,
+            "hits": hits,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python 2D PCA Projection (Zero Dependencies)
+# ---------------------------------------------------------------------------
+
+def _pca_2d(vectors: list[list[float]], iterations: int = 18) -> tuple[list[tuple[float, float]], list[float], list[float], list[float], tuple[float, float, float, float]]:
+    """
+    Compute 2D PCA coordinates for N vectors of dimension D using power iteration.
+    Returns (coords_0_to_1, mean_vec, pc1, pc2, (min_x, max_x, min_y, max_y)).
+    """
+    n = len(vectors)
+    if n == 0:
+        return [], [], [], [], (0.0, 1.0, 0.0, 1.0)
+    d = len(vectors[0])
+    if n == 1:
+        return [(0.5, 0.5)], list(vectors[0]), [0.0] * d, [0.0] * d, (0.0, 1.0, 0.0, 1.0)
+
+    mean = [0.0] * d
+    for v in vectors:
+        for j in range(d):
+            mean[j] += v[j]
+    inv_n = 1.0 / n
+    for j in range(d):
+        mean[j] *= inv_n
+
+    centered = [[v[j] - mean[j] for j in range(d)] for v in vectors]
+
+    def _power_component(data: list[list[float]], seed_offset: int) -> list[float]:
+        # Deterministic unit seed vector
+        w = [math.sin((j + 1) * (1.6180339 + seed_offset)) for j in range(d)]
+        wn = math.sqrt(sum(x * x for x in w)) or 1.0
+        w = [x / wn for x in w]
+
+        for _ in range(iterations):
+            # u = X @ w (length N)
+            u = [sum(row[j] * w[j] for j in range(d)) for row in data]
+            # w_next = X^T @ u (length D)
+            w_next = [0.0] * d
+            for row, ui in zip(data, u):
+                if ui == 0.0:
+                    continue
+                for j in range(d):
+                    w_next[j] += row[j] * ui
+            norm = math.sqrt(sum(x * x for x in w_next))
+            if norm <= 1e-12:
+                return w
+            inv = 1.0 / norm
+            w = [x * inv for x in w_next]
+        return w
+
+    pc1 = _power_component(centered, 0)
+    proj1 = [sum(row[j] * pc1[j] for j in range(d)) for row in centered]
+
+    # Deflate centered matrix for PC2
+    deflated = [[row[j] - p1 * pc1[j] for j in range(d)] for row, p1 in zip(centered, proj1)]
+    pc2 = _power_component(deflated, 1)
+    # Re-orthogonalize pc2 against pc1
+    dot12 = sum(a * b for a, b in zip(pc1, pc2))
+    pc2 = [b - dot12 * a for a, b in zip(pc1, pc2)]
+    n2 = math.sqrt(sum(x * x for x in pc2))
+    if n2 > 1e-12:
+        pc2 = [x / n2 for x in pc2]
+    proj2 = [sum(row[j] * pc2[j] for j in range(d)) for row in centered]
+
+    min_x, max_x = min(proj1), max(proj1)
+    min_y, max_y = min(proj2), max(proj2)
+    span_x = (max_x - min_x) or 1.0
+    span_y = (max_y - min_y) or 1.0
+
+    coords = [
+        (
+            round(0.07 + 0.86 * ((px - min_x) / span_x), 4),
+            round(0.09 + 0.82 * ((py - min_y) / span_y), 4),
+        )
+        for px, py in zip(proj1, proj2)
+    ]
+    return coords, mean, pc1, pc2, (min_x, max_x, min_y, max_y)
+
+
+def _project_point(vec: list[float], pca_basis: dict[str, Any]) -> tuple[float, float] | None:
+    mean = pca_basis.get("mean")
+    pc1 = pca_basis.get("pc1")
+    pc2 = pca_basis.get("pc2")
+    bounds = pca_basis.get("bounds")
+    if not mean or not pc1 or not pc2 or len(vec) != len(mean):
+        return None
+    centered = [v - m for v, m in zip(vec, mean)]
+    px = sum(c * p for c, p in zip(centered, pc1))
+    py = sum(c * p for c, p in zip(centered, pc2))
+    min_x, max_x, min_y, max_y = bounds
+    span_x = (max_x - min_x) or 1.0
+    span_y = (max_y - min_y) or 1.0
+    nx = max(0.03, min(0.97, 0.07 + 0.86 * ((px - min_x) / span_x)))
+    ny = max(0.04, min(0.96, 0.09 + 0.82 * ((py - min_y) / span_y)))
+    return round(nx, 4), round(ny, 4)
+
+
+def build_vector_space(*, topic: str | None = None, edge_threshold: float = 0.72, query: str = "") -> dict[str, Any]:
+    paths = memory_config.resolve_paths()
+    db_mtime = paths.db_path.stat().st_mtime_ns if paths.db_path.exists() else 0
+    clean_topic = "all" if not topic or topic == "all" else topic.strip().lower()
+
+    conn = memory_store.get_conn(paths.db_path)
+    now = time.time()
+    try:
+        if clean_topic == "all":
+            rows = conn.execute(
+                "SELECT id, text, topic, source, updated_at, access_count, merge_count, embedding "
+                "FROM memories WHERE archived = 0 ORDER BY id ASC"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, text, topic, source, updated_at, access_count, merge_count, embedding "
+                "FROM memories WHERE archived = 0 AND topic = ? ORDER BY id ASC",
+                (clean_topic,),
+            ).fetchall()
+    finally:
+        conn.close()
+
+    cache_key = (db_mtime, len(rows), clean_topic)
+    cached = _PCA_CACHE.get(cache_key)
+    if cached is None:
+        vecs = [list(memory_store._unpack_vec(r["embedding"])) for r in rows]
+        dim = len(vecs[0]) if vecs else 0
+        # Filter any mismatched dimensions defensively
+        valid_pairs = [(r, v) for r, v in zip(rows, vecs) if len(v) == dim] if dim else []
+        valid_rows = [p[0] for p in valid_pairs]
+        valid_vecs = [p[1] for p in valid_pairs]
+
+        coords, mean, pc1, pc2, bounds = _pca_2d(valid_vecs)
+        nodes = []
+        for r, (nx, ny) in zip(valid_rows, coords):
+            age_days = max(0.0, (now - float(r["updated_at"])) / 86400.0)
+            nodes.append(
+                {
+                    "id": int(r["id"]),
+                    "topic": r["topic"],
+                    "source": r["source"],
+                    "text": r["text"],
+                    "merge_count": int(r["merge_count"]),
+                    "access_count": int(r["access_count"]),
+                    "age_days": round(age_days, 1),
+                    "x": nx,
+                    "y": ny,
+                }
+            )
+        cached = {
+            "dim": dim,
+            "nodes": nodes,
+            "vecs": valid_vecs,
+            "mean": mean,
+            "pc1": pc1,
+            "pc2": pc2,
+            "bounds": bounds,
+        }
+        _PCA_CACHE.clear()
+        _PCA_CACHE[cache_key] = cached
+
+    nodes = cached["nodes"]
+    vecs = cached["vecs"]
+    edges: list[dict[str, Any]] = []
+    condense_pairs = 0
+    dedup_pairs = 0
+    n = len(nodes)
+    # Pairwise 768D cosine edges (capped to avoid overwhelming canvas)
+    for i in range(n):
+        vi = vecs[i]
+        id_i = nodes[i]["id"]
+        for j in range(i + 1, n):
+            sim = memory_store._dot(vi, vecs[j])
+            if sim >= memory_store.DEFAULT_CONDENSE_THRESHOLD:
+                condense_pairs += 1
+            if sim >= memory_store.DEFAULT_DEDUP_THRESHOLD:
+                dedup_pairs += 1
+            if sim >= edge_threshold:
+                edges.append({"a": id_i, "b": nodes[j]["id"], "sim": round(sim, 4)})
+    edges.sort(key=lambda e: e["sim"], reverse=True)
+    edges = edges[:300]
+
+    query_point = None
+    query_error = None
+    if query.strip() and cached["dim"] > 0:
+        try:
+            q_vec = memory_store.embed_single(query.strip(), task_type="RETRIEVAL_QUERY")
+            pt = _project_point(q_vec, cached)
+            if pt is not None:
+                # Also compute top 5 closest atoms to the query in 768D
+                q_neighbors = sorted(
+                    (
+                        {"id": nodes[i]["id"], "sim": round(memory_store._dot(q_vec, vecs[i]), 4)}
+                        for i in range(n)
+                    ),
+                    key=lambda x: x["sim"],
+                    reverse=True,
+                )[:5]
+                query_point = {"query": query.strip(), "x": pt[0], "y": pt[1], "neighbors": q_neighbors}
+        except Exception as exc:
+            query_error = str(exc)
+
+    return {
+        "dim": cached["dim"],
+        "count": n,
+        "topic": clean_topic,
+        "edge_threshold": edge_threshold,
+        "condense_pairs": condense_pairs,
+        "dedup_pairs": dedup_pairs,
+        "nodes": nodes,
+        "edges": edges,
+        "query_point": query_point,
+        "query_error": query_error,
+    }
+
+
+def get_vector_neighbors(atom_id: int, k: int = 8) -> dict[str, Any]:
+    paths = memory_config.resolve_paths()
+    conn = memory_store.get_conn(paths.db_path)
+    try:
+        rows = conn.execute(
+            "SELECT id, text, topic, source, merge_count, access_count, embedding "
+            "FROM memories WHERE archived = 0"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    target_row = None
+    target_vec = None
+    for r in rows:
+        if int(r["id"]) == atom_id:
+            target_row = r
+            target_vec = memory_store._unpack_vec(r["embedding"])
+            break
+    if target_row is None or target_vec is None:
+        return {"error": f"Memory #{atom_id} not found", "neighbors": []}
+
+    scored = []
+    for r in rows:
+        rid = int(r["id"])
+        if rid == atom_id:
+            continue
+        vec = memory_store._unpack_vec(r["embedding"])
+        if len(vec) != len(target_vec):
+            continue
+        sim = memory_store._dot(target_vec, vec)
+        scored.append(
+            {
+                "id": rid,
+                "cosine": round(sim, 4),
+                "topic": r["topic"],
+                "source": r["source"],
+                "merge_count": int(r["merge_count"]),
+                "text": r["text"],
+            }
+        )
+    scored.sort(key=lambda x: x["cosine"], reverse=True)
+    return {
+        "id": atom_id,
+        "topic": target_row["topic"],
+        "source": target_row["source"],
+        "text": target_row["text"],
+        "merge_count": int(target_row["merge_count"]),
+        "access_count": int(target_row["access_count"]),
+        "neighbors": scored[: max(1, min(k, 25))],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Vault Files, Open Loops, and Logs
+# ---------------------------------------------------------------------------
+
+def list_vault_files(paths: memory_config.MemoryPaths | None = None) -> list[dict[str, Any]]:
+    p = paths or memory_config.resolve_paths()
+    files: list[Path] = []
+    agents_md = p.vault_dir / "AGENTS.md"
+    if agents_md.exists():
+        files.append(agents_md)
+    if p.memory_dir.exists():
+        files.extend(sorted(p.memory_dir.glob("*.md")))
+        briefs_dir = p.memory_dir / "briefs"
+        if briefs_dir.exists():
+            files.extend(sorted(briefs_dir.glob("*.md")))
+
+    out = []
+    for f in files:
+        try:
+            st = f.stat()
+            rel = f.resolve().relative_to(p.vault_dir.resolve()).as_posix()
+            out.append(
+                {
+                    "path": rel,
+                    "size_bytes": st.st_size,
+                    "mtime": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                }
+            )
+        except OSError:
+            continue
+    return out
+
+
+def read_vault_file(rel_path: str, paths: memory_config.MemoryPaths | None = None) -> dict[str, Any]:
+    p = paths or memory_config.resolve_paths()
+    clean = rel_path.strip().lstrip("/")
+    if not clean or ".." in Path(clean).parts or ".git" in Path(clean).parts:
+        raise PermissionError("Invalid vault path")
+    target = (p.vault_dir / clean).resolve()
+    vault_root = p.vault_dir.resolve()
+    try:
+        resolved_rel = target.relative_to(vault_root).as_posix()
+    except ValueError as exc:
+        raise PermissionError("Path escapes vault root") from exc
+    if target.suffix.lower() != ".md" or not target.is_file():
+        raise FileNotFoundError(f"Markdown file not found: {clean}")
+    st = target.stat()
+    return {
+        "path": resolved_rel,
+        "size_bytes": st.st_size,
+        "mtime": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        "content": target.read_text(encoding="utf-8"),
+    }
+
+
+def parse_open_loops(paths: memory_config.MemoryPaths | None = None) -> list[dict[str, Any]]:
+    p = paths or memory_config.resolve_paths()
+    loops_file = p.memory_dir / "open-loops.md"
+    if not loops_file.exists():
+        return []
+    items = []
+    for idx, raw in enumerate(loops_file.read_text(encoding="utf-8").splitlines()):
+        m = re.match(r"^(\s*[-*]\s+)\[([ xX])\](\s+.*)$", raw)
+        if m:
+            items.append(
+                {
+                    "line": idx,
+                    "done": m.group(2).lower() == "x",
+                    "text": m.group(3).strip(),
+                }
+            )
+    return items
+
+
+def toggle_open_loop(line_index: int, expected_text: str, paths: memory_config.MemoryPaths | None = None) -> dict[str, Any]:
+    p = paths or memory_config.resolve_paths()
+    loops_file = p.memory_dir / "open-loops.md"
+    if not loops_file.exists():
+        raise FileNotFoundError("memory/open-loops.md not found")
+    lines = loops_file.read_text(encoding="utf-8").splitlines()
+    if line_index < 0 or line_index >= len(lines):
+        raise ValueError("Line index out of range")
+    m = re.match(r"^(\s*[-*]\s+)\[([ xX])\](\s+.*)$", lines[line_index])
+    if not m:
+        raise ValueError("Target line is not a checkbox item")
+    actual_text = m.group(3).strip()
+    if expected_text and actual_text != expected_text.strip():
+        raise ValueError("Open-loop line changed on disk; refresh and retry")
+    new_done = m.group(2).lower() != "x"
+    mark = "x" if new_done else " "
+    lines[line_index] = f"{m.group(1)}[{mark}]{m.group(3)}"
+    loops_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"line": line_index, "done": new_done, "text": actual_text}
+
+
+def read_logs(paths: memory_config.MemoryPaths | None = None, tail_lines: int = 80) -> dict[str, Any]:
+    p = paths or memory_config.resolve_paths()
+    log_entries: list[dict[str, Any]] = []
+    if p.logs_dir.exists():
+        for f in sorted(p.logs_dir.glob("*.log")):
+            try:
+                content = f.read_text(encoding="utf-8", errors="replace").splitlines()
+                log_entries.append(
+                    {
+                        "name": f.name,
+                        "size_bytes": f.stat().st_size,
+                        "lines": content[-tail_lines:],
+                    }
+                )
+            except OSError:
+                continue
+    return {
+        "logs_dir": str(p.logs_dir),
+        "watermark": _read_watermark(p.watermark_path),
+        "files": log_entries,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Self-Contained btop TUI HTML/CSS/JS Frontend (100% Offline, Zero CDNs)
+# ---------------------------------------------------------------------------
+
+def render_html(csrf_token: str, port: int) -> str:
+    return HTML_TEMPLATE.replace("__CSRF_TOKEN__", csrf_token).replace("__PORT__", str(port))
+
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>personal-memory // btop console</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #111622;
+    --panel2: #0e131d;
+    --border: #243047;
+    --fg: #d7e0f0;
+    --muted: #7b8ba8;
+    --primary: #38bdf8;
+    --primary-fg: #07131e;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --c1: #38bdf8;
+    --c2: #34d399;
+    --c3: #fbbf24;
+    --c4: #f472b6;
+    --c5: #a78bfa;
+  }
+  [data-theme="light"] {
+    --bg: #f3f5f8;
+    --panel: #ffffff;
+    --panel2: #f8fafc;
+    --border: #cbd5e1;
+    --fg: #0f172a;
+    --muted: #475569;
+    --primary: #0284c7;
+    --primary-fg: #ffffff;
+    --ok: #059669;
+    --warn: #d97706;
+    --err: #dc2626;
+    --c1: #0284c7;
+    --c2: #059669;
+    --c3: #d97706;
+    --c4: #db2777;
+    --c5: #7c3aed;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--fg);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    font-size: 12px; line-height: 1.45;
+  }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 12px 14px 36px; display: flex; flex-direction: column; gap: 10px; }
+  .box { background: var(--panel); border: 1px solid var(--border); }
+  .box-hd {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--panel2);
+  }
+  .box-title { color: var(--primary); font-weight: 700; letter-spacing: 0.02em; }
+  .box-body { padding: 10px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .grid { display: grid; gap: 10px; }
+  .g-3 { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .col-5 { grid-column: span 5; }
+  .col-4 { grid-column: span 4; }
+  .col-3 { grid-column: span 3; }
+  .col-6 { grid-column: span 6; }
+  .col-7 { grid-column: span 7; }
+  .col-8 { grid-column: span 8; }
+  .col-9 { grid-column: span 9; }
+  .col-12 { grid-column: span 12; }
+  @media (max-width: 960px) {
+    .col-5, .col-4, .col-3, .col-6, .col-7, .col-8, .col-9 { grid-column: span 12; }
+  }
+  .muted { color: var(--muted); }
+  .ok { color: var(--ok); }
+  .warn { color: var(--warn); }
+  .err { color: var(--err); }
+  .pri { color: var(--primary); }
+  .bold { font-weight: 700; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+  button, select, input {
+    font-family: inherit; font-size: 12px; color: var(--fg);
+    background: var(--panel2); border: 1px solid var(--border);
+    padding: 4px 8px; outline: none;
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--primary); }
+  button.active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 700; }
+  input:focus, select:focus { border-color: var(--primary); }
+  .kv { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
+  .kv + .kv { border-top: 1px dotted color-mix(in srgb, var(--border) 60%, transparent); }
+  .kpi-strip {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+    border: 1px solid var(--border); background: var(--panel);
+  }
+  @media (max-width: 820px) { .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi { padding: 8px 10px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+  .kpi-val { font-size: 18px; font-weight: 700; margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); background: var(--panel2); font-weight: 600; white-space: nowrap; }
+  tr:hover td { background: var(--panel2); }
+  .tag { display: inline-block; padding: 0 5px; border: 1px solid var(--border); background: var(--panel2); }
+  .scroll-x { overflow-x: auto; }
+  .hidden { display: none !important; }
+  .loop-btn {
+    width: 100%; text-align: left; display: flex; gap: 8px; align-items: flex-start;
+    background: transparent; border: 1px solid transparent; padding: 5px 6px;
+  }
+  .loop-btn:hover { background: var(--panel2); border-color: var(--border); }
+  .loop-box { white-space: nowrap; flex-shrink: 0; font-weight: 700; }
+  .loop-text { flex: 1; min-width: 0; }
+  .loop-text code { background: var(--panel2); border: 1px solid var(--border); padding: 0 4px; }
+  .done { text-decoration: line-through; color: var(--muted); }
+  pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
+  .file-btn { width: 100%; text-align: left; display: flex; justify-content: space-between; gap: 6px; margin-bottom: 3px; }
+  .md-view h1 { font-size: 16px; color: var(--primary); margin: 0 0 8px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+  .md-view h2 { font-size: 13px; color: var(--ok); margin: 14px 0 6px; }
+  .md-view h3 { font-size: 12px; color: var(--warn); margin: 10px 0 4px; }
+  .md-view li { margin: 3px 0; }
+  .md-view code { background: var(--panel2); border: 1px solid var(--border); padding: 0 4px; }
+  .stage-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+  @media (max-width: 900px) { .stage-grid { grid-template-columns: 1fr; } }
+  .stage { padding: 8px; border: 1px solid var(--border); background: var(--panel2); }
+  .footer-bar {
+    position: fixed; bottom: 0; left: 0; right: 0;
+    background: var(--panel2); border-top: 1px solid var(--border);
+    padding: 4px 14px; display: flex; flex-wrap: wrap; gap: 14px; align-items: center;
+    font-size: 12px; z-index: 20;
+  }
+  #vec-canvas { width: 100%; height: 390px; display: block; background: var(--panel2); border: 1px solid var(--border); cursor: crosshair; }
+  .toast { position: fixed; top: 12px; right: 14px; padding: 6px 10px; background: var(--panel); border: 1px solid var(--primary); color: var(--primary); z-index: 30; }
+</style>
+</head>
+<body>
+<div id="toast" class="toast hidden"></div>
+<div class="wrap">
+
+  <!-- TOP BTOP STATUS BAR -->
+  <div class="box">
+    <div class="box-hd">
+      <div class="row">
+        <span class="box-title">┌─[ PERSONAL-MEMORY // btop ]</span>
+        <span class="ok">● 127.0.0.1:__PORT__</span>
+        <span id="hdr-meta" class="muted">loading...</span>
+      </div>
+      <div class="tabs">
+        <button id="t-console" class="active" onclick="setTab('console')">[1] CONSOLE</button>
+        <button id="t-vectors" onclick="setTab('vectors')">[2] VECTOR SPACE</button>
+        <button id="t-vault" onclick="setTab('vault')">[3] VAULT</button>
+        <button id="t-pipeline" onclick="setTab('pipeline')">[4] PIPELINE</button>
+        <button id="t-logs" onclick="setTab('logs')">[5] LOGS &amp; SQL</button>
+        <button onclick="runBackfill()" title="Re-index Markdown into vectors.db">[r] BACKFILL</button>
+        <button onclick="toggleTheme()" title="Toggle dark/light theme">[t] THEME</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 1: CONSOLE -->
+  <section id="view-console" class="grid" style="gap:10px;">
+    <div id="kpi-strip" class="kpi-strip"></div>
+
+    <div class="grid g-3">
+      <div class="box col-5">
+        <div class="box-hd"><span class="box-title">├─[ TOPIC_ALLOCATION ]</span><span id="alloc-total" class="muted"></span></div>
+        <div class="box-body" id="topic-alloc"></div>
+      </div>
+      <div class="box col-4">
+        <div class="box-hd"><span class="box-title">├─[ GUARDRAILS &amp; SYNC ]</span><span id="guard-status" class="ok">CHECKING</span></div>
+        <div class="box-body" id="guard-panel"></div>
+      </div>
+      <div class="box col-3">
+        <div class="box-hd"><span class="box-title">├─[ ENGINE_PARAMS ]</span><span class="muted">CFG</span></div>
+        <div class="box-body" id="params-panel"></div>
+      </div>
+    </div>
+
+    <!-- LIVE HYBRID QUERY REPL -->
+    <div class="box">
+      <div class="box-hd">
+        <div class="row" style="flex:1; min-width:240px;">
+          <span class="ok bold">query&gt;</span>
+          <input id="search-q" type="text" style="flex:1; min-width:160px;" placeholder="hybrid semantic + FTS5 search (press Enter or / to focus)..." onkeydown="if(event.key==='Enter') runSearch()" />
+          <select id="search-topic" onchange="runSearch()"><option value="all">--topic=all</option></select>
+          <select id="search-k" onchange="runSearch()"><option value="12">--k=12</option><option value="25">--k=25</option><option value="50">--k=50</option></select>
+          <button onclick="runSearch()">RUN</button>
+        </div>
+        <span id="search-meta" class="muted">ready</span>
+      </div>
+      <div class="scroll-x">
+        <table>
+          <thead>
+            <tr><th>ID</th><th>SCORE</th><th>COS</th><th>FTS5</th><th>AGE</th><th>MRG</th><th>TOPIC</th><th>PAYLOAD</th></tr>
+          </thead>
+          <tbody id="search-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- OPEN LOOPS -->
+    <div class="box">
+      <div class="box-hd">
+        <span class="box-title">├─[ OPEN_LOOPS // memory/open-loops.md ]</span>
+        <span id="loops-meta" class="muted">click to toggle [ ] / [x]</span>
+      </div>
+      <div class="box-body" id="loops-list"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: VECTOR SPACE -->
+  <section id="view-vectors" class="hidden grid g-3">
+    <div class="box col-8">
+      <div class="box-hd">
+        <span class="box-title">├─[ 2D_EMBEDDING_PROJECTION // PCA OF 768D VECTORS ]</span>
+        <span id="vec-meta" class="muted">loading...</span>
+      </div>
+      <div class="box-body" style="display:flex; flex-direction:column; gap:8px;">
+        <div class="row">
+          <input id="vec-query" type="text" style="flex:1; min-width:180px;" placeholder="plot a live search query on the 2D map (embeds via Ollama)..." onkeydown="if(event.key==='Enter') loadVectorSpace()" />
+          <button onclick="loadVectorSpace()">PLOT</button>
+          <select id="vec-topic" onchange="loadVectorSpace()"><option value="all">all topics</option></select>
+          <label class="muted">edge cos &gt;= <span id="vec-thresh-lbl">0.72</span>
+            <input id="vec-thresh" type="range" min="0.55" max="0.95" step="0.01" value="0.72" oninput="document.getElementById('vec-thresh-lbl').textContent=this.value" onchange="loadVectorSpace()" />
+          </label>
+        </div>
+        <canvas id="vec-canvas"></canvas>
+        <div id="vec-legend" class="row muted"></div>
+      </div>
+    </div>
+
+    <div class="box col-4">
+      <div class="box-hd">
+        <span class="box-title">├─[ ATOM_INSPECTOR // 768D ]</span>
+        <span id="vec-sel-id" class="pri">—</span>
+      </div>
+      <div class="box-body" id="vec-inspector">
+        <div class="muted">Click any node on the canvas to inspect its exact 768D cosine neighbors.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: VAULT -->
+  <section id="view-vault" class="hidden grid g-3">
+    <div class="box col-3">
+      <div class="box-hd"><span class="box-title">├─[ VAULT_FILES ]</span><span class="ok">.memory-vault</span></div>
+      <div class="box-body" id="vault-files"></div>
+    </div>
+    <div class="box col-9">
+      <div class="box-hd">
+        <span id="vault-title" class="box-title">├─[ SELECT A FILE ]</span>
+        <div class="row">
+          <span id="vault-stat" class="muted"></span>
+          <button id="vm-read" class="active" onclick="setVaultMode('read')">READ</button>
+          <button id="vm-raw" onclick="setVaultMode('raw')">RAW</button>
+        </div>
+      </div>
+      <div class="box-body" id="vault-content"></div>
+    </div>
+  </section>
+
+  <!-- TAB 4: PIPELINE & JSON INSPECTOR -->
+  <section id="view-pipeline" class="hidden grid" style="gap:10px;">
+    <div class="box">
+      <div class="box-hd"><span class="box-title">├─[ 3-TIER_MEMORY_PIPELINE ]</span><span class="ok">● LOCAL-FIRST</span></div>
+      <div class="box-body">
+        <div id="pipeline-stages" class="stage-grid"></div>
+      </div>
+    </div>
+    <div class="grid g-3">
+      <div class="box col-6">
+        <div class="box-hd"><span class="box-title">├─[ 14-DAY_INGEST_HISTOGRAM ]</span><span class="muted">active atoms / day</span></div>
+        <div class="box-body" id="activity-chart"></div>
+      </div>
+      <div class="box col-6">
+        <div class="box-hd">
+          <span class="box-title">├─[ LIVE_API_PAYLOAD ]</span>
+          <div class="row">
+            <button id="api-btn-ov" class="active" onclick="showRawApi('overview')">/api/overview</button>
+            <button id="api-btn-sr" onclick="showRawApi('search')">last /api/search</button>
+          </div>
+        </div>
+        <div class="box-body"><pre id="raw-api-json" style="max-height:260px; overflow:auto;"></pre></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: LOGS & SQL -->
+  <section id="view-logs" class="hidden grid" style="gap:10px;">
+    <div class="box">
+      <div class="box-hd">
+        <span class="box-title">├─[ SQLITE_TABLE // memories ]</span>
+        <div class="row">
+          <select id="sql-archived" onchange="loadSqlTable()">
+            <option value="0">archived = 0 (active)</option>
+            <option value="1">archived = 1 (archived)</option>
+          </select>
+          <button onclick="loadSqlTable()">REFRESH</button>
+        </div>
+      </div>
+      <div class="scroll-x" style="max-height:300px; overflow:auto;">
+        <table>
+          <thead><tr><th>ID</th><th>TOPIC</th><th>SOURCE</th><th>UPDATED</th><th>MRG</th><th>ACC</th><th>TEXT</th></tr></thead>
+          <tbody id="sql-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="box">
+      <div class="box-hd"><span class="box-title">├─[ STATE_LOGS ]</span><span id="logs-dir" class="muted"></span></div>
+      <div class="box-body" id="logs-body"></div>
+    </div>
+  </section>
+
+</div>
+
+<div class="footer-bar">
+  <span><b>[1-5]</b> TABS</span>
+  <span><b>[/]</b> SEARCH</span>
+  <span><b>[r]</b> BACKFILL</span>
+  <span><b>[t]</b> THEME</span>
+  <span id="footer-vault" class="muted"></span>
+  <span class="pri" style="margin-left:auto;">└─[ ZERO-DEP STDLIB · 127.0.0.1 ONLY ]─┘</span>
+</div>
+
+<script>
+const CSRF = "__CSRF_TOKEN__";
+let OVERVIEW = null;
+let LAST_SEARCH = null;
+let VEC_DATA = null;
+let VEC_SELECTED = null;
+let VEC_NEIGHBORS = null;
+let VAULT_FILES = [];
+let VAULT_CUR = null;
+let VAULT_MODE = "read";
+
+function esc(s) {
+  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.add("hidden"), 2600);
+}
+
+async function api(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method === "POST") {
+    headers["Content-Type"] = "application/json";
+    headers["X-CSRF-Token"] = CSRF;
+  }
+  const res = await fetch(url, Object.assign({}, opts, { headers }));
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function setTab(name) {
+  ["console","vectors","vault","pipeline","logs"].forEach(t => {
+    document.getElementById("view-" + t).classList.toggle("hidden", t !== name);
+    document.getElementById("t-" + t).classList.toggle("active", t === name);
+  });
+  if (name === "vectors") {
+    if (!VEC_DATA) loadVectorSpace();
+    else requestAnimationFrame(drawVectorCanvas);
+  }
+  if (name === "vault" && !VAULT_FILES.length) loadVaultFiles();
+  if (name === "logs") { loadSqlTable(); loadLogs(); }
+  if (name === "pipeline") renderPipeline();
+}
+
+function toggleTheme() {
+  const root = document.documentElement;
+  const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+  root.setAttribute("data-theme", next);
+  if (VEC_DATA) drawVectorCanvas();
+}
+
+function asciiBar(ratio, width = 18) {
+  const filled = Math.max(0, Math.min(width, Math.round(ratio * width)));
+  return "█".repeat(filled) + "░".repeat(width - filled);
+}
+
+async function loadOverview() {
+  OVERVIEW = await api("/api/overview");
+  const s = OVERVIEW.stats;
+  const g = OVERVIEW.git;
+  const gr = OVERVIEW.guardrails;
+  const db = OVERVIEW.db_meta;
+
+  document.getElementById("hdr-meta").textContent =
+    `PID:${OVERVIEW.server.pid} · SQLITE:${db.journal_mode} · ${s.backend.toUpperCase()}:${s.embed_model} (${db.embedding_dim}d) · HEAD:${g.head || "none"}`;
+  document.getElementById("footer-vault").textContent = OVERVIEW.paths.vault_dir;
+
+  document.getElementById("kpi-strip").innerHTML = `
+    <div class="kpi"><div class="muted">ACTIVE_ATOMS</div><div class="kpi-val">${s.active_memories}</div></div>
+    <div class="kpi"><div class="muted">ARCHIVED</div><div class="kpi-val muted">${s.archived_memories}</div></div>
+    <div class="kpi"><div class="muted">VECTORS_DB</div><div class="kpi-val">${s.db_size_kb} KB</div></div>
+    <div class="kpi"><div class="muted">OPEN_LOOPS</div><div class="kpi-val ${OVERVIEW.open_loops_open ? 'warn' : 'ok'}">${OVERVIEW.open_loops_open}</div></div>
+    <div class="kpi"><div class="muted">EMBED_DIM</div><div class="kpi-val">${db.embedding_dim || "—"}</div></div>
+    <div class="kpi"><div class="muted">GIT_SYNC</div><div class="kpi-val ${g.remote ? 'ok' : 'muted'}">${g.remote ? 'SSH' : 'LOCAL'}</div></div>
+  `;
+
+  // Topic allocation
+  const topics = Object.entries(s.topics || {});
+  const total = Math.max(1, s.active_memories || 1);
+  document.getElementById("alloc-total").textContent = `${s.active_memories} ACT / ${s.archived_memories} ARC`;
+  const colors = ["var(--c1)","var(--c2)","var(--c3)","var(--c4)","var(--c5)"];
+  document.getElementById("topic-alloc").innerHTML = topics.map(([t, cnt], idx) => {
+    const pct = Math.round((cnt / total) * 100);
+    return `<div class="kv"><span>${esc(t.padEnd(12," "))}</span><span style="color:${colors[idx % colors.length]}">${asciiBar(cnt / total, 18)}</span><span>${cnt} (${pct}%)</span></div>`;
+  }).join("") || '<div class="muted">No active memories yet.</div>';
+
+  // Populate topic dropdowns
+  const opts = ['<option value="all">--topic=all</option>']
+    .concat(topics.map(([t, cnt]) => `<option value="${esc(t)}">--topic=${esc(t)} (${cnt})</option>`))
+    .join("");
+  document.getElementById("search-topic").innerHTML = opts;
+  document.getElementById("vec-topic").innerHTML = opts.replaceAll("--topic=", "");
+
+  // Guardrails
+  const allOk = gr.loopback_only && gr.host_check && gr.vault_marker && gr.pre_push_hook;
+  document.getElementById("guard-status").textContent = allOk ? "ALL PASS" : "CHECK";
+  document.getElementById("guard-status").className = allOk ? "ok" : "warn";
+  document.getElementById("guard-panel").innerHTML = `
+    <div class="kv"><span class="muted">LOOPBACK_ONLY</span><span class="ok">[PASS] 127.0.0.1</span></div>
+    <div class="kv"><span class="muted">HOST_CHECK</span><span class="ok">[PASS] STRICT</span></div>
+    <div class="kv"><span class="muted">VAULT_MARKER</span><span class="${gr.vault_marker ? 'ok' : 'warn'}">${gr.vault_marker ? '[PASS] PRESENT' : '[WARN] MISSING'}</span></div>
+    <div class="kv"><span class="muted">PRE_PUSH_HOOK</span><span class="${gr.pre_push_hook ? 'ok' : 'warn'}">${gr.pre_push_hook ? '[PASS] BLOCK_PUB' : '[WARN] MISSING'}</span></div>
+    <div class="kv"><span class="muted">PERMS (VAULT/CFG)</span><span>${esc(gr.vault_mode || '—')} / ${esc(gr.config_mode || '—')}</span></div>
+    <div class="kv"><span class="muted">GIT_HEAD</span><span class="${g.dirty_files ? 'warn' : 'ok'}">${esc(g.head || 'none')} (${g.dirty_files} dirty)</span></div>
+  `;
+
+  // Params
+  document.getElementById("params-panel").innerHTML = `
+    <div class="kv"><span class="muted">BACKEND</span><span>${esc(s.backend)}</span></div>
+    <div class="kv"><span class="muted">MODEL</span><span>${esc(s.embed_model)}</span></div>
+    <div class="kv"><span class="muted">DEDUP_COS</span><span>${s.dedup_threshold}</span></div>
+    <div class="kv"><span class="muted">CONDENSE_COS</span><span>${s.condense_threshold}</span></div>
+    <div class="kv"><span class="muted">DB_PAGES</span><span>${db.page_count} x ${db.page_size}B</span></div>
+    <div class="kv"><span class="muted">WATERMARK</span><span>${OVERVIEW.watermark.conversations} conv</span></div>
+  `;
+
+  showRawApi("overview");
+}
+
+async function runSearch() {
+  const q = document.getElementById("search-q").value.trim();
+  const topic = document.getElementById("search-topic").value;
+  const k = document.getElementById("search-k").value;
+  document.getElementById("search-meta").textContent = "searching...";
+  try {
+    const res = await api(`/api/search?q=${encodeURIComponent(q)}&topic=${encodeURIComponent(topic)}&k=${k}`);
+    LAST_SEARCH = res;
+    document.getElementById("search-meta").textContent =
+      `${res.hits.length} rows · ${res.latency_ms}ms · mode=${res.mode}` + (res.warning ? ` (fallback)` : "");
+    document.getElementById("search-tbody").innerHTML = res.hits.map(h => `
+      <tr onclick="jumpToVector(${h.id})" style="cursor:pointer;" title="Click to inspect in Vector Space">
+        <td class="muted">#${h.id}</td>
+        <td class="bold">${h.score ? h.score.toFixed(2) : "—"}</td>
+        <td class="muted">${h.cosine ? h.cosine.toFixed(2) : "—"}</td>
+        <td class="${h.fts5_hit ? 'ok' : 'muted'}">${h.fts5_hit ? 'HIT' : '---'}</td>
+        <td class="muted">${h.age_days}d</td>
+        <td class="muted">x${h.merge_count}</td>
+        <td><span class="tag pri">${esc(h.topic)}</span></td>
+        <td>${esc(h.text)}</td>
+      </tr>
+    `).join("") || '<tr><td colspan="8" class="muted">0 matching atoms.</td></tr>';
+  } catch (e) {
+    document.getElementById("search-meta").textContent = "error: " + e.message;
+  }
+}
+
+async function loadOpenLoops() {
+  const data = await api("/api/open-loops");
+  const items = data.items || [];
+  const openCnt = items.filter(i => !i.done).length;
+  document.getElementById("loops-meta").textContent = `${openCnt} open / ${items.length} total · click to toggle`;
+  document.getElementById("loops-list").innerHTML = items.map(i => `
+    <button class="loop-btn ${i.done ? 'done' : ''}" onclick='toggleLoop(${i.line}, ${JSON.stringify(i.text)})'>
+      <span class="loop-box ${i.done ? 'ok' : 'warn'}">${i.done ? '[x]' : '[ ]'}</span>
+      <span class="loop-text">${inlineMd(i.text)}</span>
+    </button>
+  `).join("") || '<div class="muted">No checkbox items found in memory/open-loops.md.</div>';
+}
+
+async function toggleLoop(line, text) {
+  try {
+    await api("/api/open-loops/toggle", { method: "POST", body: JSON.stringify({ line, text }) });
+    toast("Updated memory/open-loops.md");
+    await Promise.all([loadOpenLoops(), loadOverview()]);
+  } catch (e) {
+    toast("Error: " + e.message);
+  }
+}
+
+async function runBackfill() {
+  toast("Running backfill...");
+  try {
+    const res = await api("/api/backfill", { method: "POST", body: "{}" });
+    toast(`Backfill done: +${res.inserted} inserted, ~${res.merged} merged, -${res.archived} archived`);
+    VEC_DATA = null;
+    await Promise.all([loadOverview(), runSearch(), loadOpenLoops()]);
+  } catch (e) {
+    toast("Backfill failed: " + e.message);
+  }
+}
+
+// VECTOR SPACE
+function topicColor(topic) {
+  const st = getComputedStyle(document.documentElement);
+  const map = { log: "--c1", projects: "--c2", interests: "--c3", "open-loops": "--c4", briefs: "--c5" };
+  return st.getPropertyValue(map[topic] || "--primary").trim() || "#38bdf8";
+}
+
+async function loadVectorSpace() {
+  const topic = document.getElementById("vec-topic").value;
+  const thresh = document.getElementById("vec-thresh").value;
+  const q = document.getElementById("vec-query").value.trim();
+  document.getElementById("vec-meta").textContent = "computing 2D PCA...";
+  try {
+    VEC_DATA = await api(`/api/vectors?topic=${encodeURIComponent(topic)}&threshold=${thresh}&q=${encodeURIComponent(q)}`);
+    document.getElementById("vec-meta").textContent =
+      `${VEC_DATA.count} nodes (${VEC_DATA.dim}d) · ${VEC_DATA.edges.length} edges · ${VEC_DATA.condense_pairs} condense pairs`;
+    const uniqueTopics = [...new Set(VEC_DATA.nodes.map(n => n.topic))];
+    document.getElementById("vec-legend").innerHTML = uniqueTopics.map(t =>
+      `<span><span style="color:${topicColor(t)}">●</span> ${esc(t)}</span>`
+    ).join("") + (VEC_DATA.query_point ? `<span class="warn">✦ query: "${esc(VEC_DATA.query_point.query)}"</span>` : "")
+      + (VEC_DATA.query_error ? `<span class="err">query embed error: ${esc(VEC_DATA.query_error)}</span>` : "");
+    if (!VEC_SELECTED && VEC_DATA.nodes.length) {
+      await selectVectorNode(VEC_DATA.nodes[0].id);
+    } else {
+      drawVectorCanvas();
+    }
+  } catch (e) {
+    document.getElementById("vec-meta").textContent = "error: " + e.message;
+  }
+}
+
+async function selectVectorNode(id) {
+  VEC_SELECTED = id;
+  document.getElementById("vec-sel-id").textContent = "#" + id;
+  try {
+    VEC_NEIGHBORS = await api(`/api/vectors/neighbors?id=${id}&k=8`);
+    const n = VEC_NEIGHBORS;
+    document.getElementById("vec-inspector").innerHTML = `
+      <div class="kv"><span class="muted">TOPIC</span><span class="pri">${esc(n.topic)}</span></div>
+      <div class="kv"><span class="muted">SOURCE</span><span>${esc(n.source)}</span></div>
+      <div class="kv"><span class="muted">MERGES / ACCESS</span><span>x${n.merge_count} / ${n.access_count}</span></div>
+      <div style="margin:8px 0; padding:8px; background:var(--panel2); border:1px solid var(--border);">${esc(n.text)}</div>
+      <div class="muted bold" style="margin:8px 0 4px;">EXACT 768D NEAREST NEIGHBORS</div>
+      ${(n.neighbors || []).map(nb => `
+        <button class="file-btn" onclick="selectVectorNode(${nb.id})">
+          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#${nb.id} [${esc(nb.topic)}] ${esc(nb.text.slice(0,42))}</span>
+          <span class="${nb.cosine >= 0.82 ? 'warn bold' : 'pri'}">${nb.cosine.toFixed(3)}</span>
+        </button>
+      `).join("")}
+    `;
+  } catch (e) {
+    document.getElementById("vec-inspector").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  }
+  drawVectorCanvas();
+}
+
+function jumpToVector(id) {
+  setTab("vectors");
+  const go = () => selectVectorNode(id);
+  if (!VEC_DATA) loadVectorSpace().then(go);
+  else go();
+}
+
+function drawVectorCanvas() {
+  const canvas = document.getElementById("vec-canvas");
+  if (!canvas || !VEC_DATA) return;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width) return;
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  const W = rect.width, H = rect.height;
+
+  const st = getComputedStyle(document.documentElement);
+  const border = st.getPropertyValue("--border").trim();
+  const fg = st.getPropertyValue("--fg").trim();
+  const muted = st.getPropertyValue("--muted").trim();
+  const pri = st.getPropertyValue("--primary").trim();
+  const warn = st.getPropertyValue("--warn").trim();
+
+  ctx.clearRect(0, 0, W, H);
+  // Grid
+  ctx.strokeStyle = border; ctx.globalAlpha = 0.35; ctx.lineWidth = 1;
+  for (let x = 50; x < W; x += 50) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 50; y < H; y += 50) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  ctx.globalAlpha = 1;
+
+  const byId = new Map(VEC_DATA.nodes.map(n => [n.id, n]));
+
+  // Background threshold edges
+  ctx.strokeStyle = border; ctx.lineWidth = 1; ctx.globalAlpha = 0.45;
+  for (const e of VEC_DATA.edges) {
+    const a = byId.get(e.a), b = byId.get(e.b);
+    if (!a || !b) continue;
+    ctx.beginPath(); ctx.moveTo(a.x * W, a.y * H); ctx.lineTo(b.x * W, b.y * H); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  // Highlight selected node's exact 768D neighbors
+  if (VEC_SELECTED && byId.has(VEC_SELECTED) && VEC_NEIGHBORS) {
+    const sel = byId.get(VEC_SELECTED);
+    ctx.strokeStyle = pri; ctx.lineWidth = 1.6;
+    for (const nb of (VEC_NEIGHBORS.neighbors || []).slice(0, 5)) {
+      const target = byId.get(nb.id);
+      if (!target) continue;
+      ctx.globalAlpha = 0.7;
+      ctx.beginPath(); ctx.moveTo(sel.x * W, sel.y * H); ctx.lineTo(target.x * W, target.y * H); ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = muted; ctx.font = "11px monospace";
+      ctx.fillText(nb.cosine.toFixed(2), ((sel.x + target.x) * W) / 2 + 3, ((sel.y + target.y) * H) / 2 - 3);
+    }
+  }
+
+  // Nodes
+  for (const n of VEC_DATA.nodes) {
+    const x = n.x * W, y = n.y * H;
+    const isSel = n.id === VEC_SELECTED;
+    ctx.beginPath();
+    ctx.arc(x, y, isSel ? 7 : 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = topicColor(n.topic);
+    ctx.fill();
+    if (isSel) {
+      ctx.strokeStyle = fg; ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = fg; ctx.font = "12px monospace";
+      ctx.fillText("#" + n.id, x + 9, y + 4);
+    }
+  }
+
+  // Query crosshair if plotted
+  if (VEC_DATA.query_point) {
+    const qp = VEC_DATA.query_point;
+    const qx = qp.x * W, qy = qp.y * H;
+    ctx.strokeStyle = warn; ctx.lineWidth = 1.5;
+    for (const nb of qp.neighbors || []) {
+      const t = byId.get(nb.id);
+      if (!t) continue;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.moveTo(qx, qy); ctx.lineTo(t.x * W, t.y * H); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(qx, qy, 7, 0, Math.PI * 2); ctx.fillStyle = warn; ctx.fill();
+    ctx.fillStyle = warn; ctx.font = "12px monospace";
+    ctx.fillText("✦ QUERY", qx + 10, qy + 4);
+  }
+}
+
+document.getElementById("vec-canvas").addEventListener("click", (e) => {
+  if (!VEC_DATA || !VEC_DATA.nodes.length) return;
+  const rect = e.target.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  let best = 20, hit = null;
+  for (const n of VEC_DATA.nodes) {
+    const d = Math.hypot(n.x * rect.width - mx, n.y * rect.height - my);
+    if (d < best) { best = d; hit = n; }
+  }
+  if (hit) selectVectorNode(hit.id);
+});
+window.addEventListener("resize", () => { if (VEC_DATA) drawVectorCanvas(); });
+
+// VAULT
+async function loadVaultFiles() {
+  const data = await api("/api/vault/files");
+  VAULT_FILES = data.files || [];
+  document.getElementById("vault-files").innerHTML = VAULT_FILES.map(f => `
+    <button class="file-btn ${VAULT_CUR && VAULT_CUR.path === f.path ? 'active' : ''}" onclick='openVaultFile(${JSON.stringify(f.path)})'>
+      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(f.path)}</span>
+      <span class="muted">${(f.size_bytes/1024).toFixed(1)}K</span>
+    </button>
+  `).join("") || '<div class="muted">No markdown files found.</div>';
+  if (VAULT_FILES.length && !VAULT_CUR) openVaultFile(VAULT_FILES[0].path);
+}
+
+async function openVaultFile(path) {
+  VAULT_CUR = await api(`/api/vault/file?path=${encodeURIComponent(path)}`);
+  document.getElementById("vault-title").textContent = "├─[ " + VAULT_CUR.path + " ]";
+  document.getElementById("vault-stat").textContent = `${VAULT_CUR.size_bytes} B · ${VAULT_CUR.mtime}`;
+  loadVaultFiles();
+  renderVaultBody();
+}
+
+function setVaultMode(mode) {
+  VAULT_MODE = mode;
+  document.getElementById("vm-read").classList.toggle("active", mode === "read");
+  document.getElementById("vm-raw").classList.toggle("active", mode === "raw");
+  renderVaultBody();
+}
+
+function inlineMd(s) {
+  return esc(s)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+}
+
+function renderSimpleMd(md) {
+  const lines = md.split("\n");
+  let html = '<div class="md-view">', inList = false;
+  const inline = inlineMd;
+  for (const raw of lines) {
+    const ln = raw.trim();
+    if (ln.startsWith("### ")) { if (inList) { html += "</ul>"; inList = false; } html += `<h3>${inline(ln.slice(4))}</h3>`; }
+    else if (ln.startsWith("## ")) { if (inList) { html += "</ul>"; inList = false; } html += `<h2>${inline(ln.slice(3))}</h2>`; }
+    else if (ln.startsWith("# ")) { if (inList) { html += "</ul>"; inList = false; } html += `<h1>${inline(ln.slice(2))}</h1>`; }
+    else if (/^[-*]\s+/.test(ln)) { if (!inList) { html += "<ul>"; inList = true; } html += `<li>${inline(ln.replace(/^[-*]\s+/, ""))}</li>`; }
+    else if (!ln) { if (inList) { html += "</ul>"; inList = false; } }
+    else { if (inList) { html += "</ul>"; inList = false; } html += `<p>${inline(ln)}</p>`; }
+  }
+  if (inList) html += "</ul>";
+  return html + "</div>";
+}
+
+function renderVaultBody() {
+  if (!VAULT_CUR) return;
+  const el = document.getElementById("vault-content");
+  el.innerHTML = VAULT_MODE === "raw"
+    ? `<pre>${esc(VAULT_CUR.content)}</pre>`
+    : renderSimpleMd(VAULT_CUR.content);
+}
+
+// PIPELINE
+function renderPipeline() {
+  if (!OVERVIEW) return;
+  const s = OVERVIEW.stats, g = OVERVIEW.git, db = OVERVIEW.db_meta;
+  document.getElementById("pipeline-stages").innerHTML = `
+    <div class="stage"><div class="ok">STAGE 1 · OK</div><div class="bold">Tier 1 · AGENTS.md</div><div class="muted">Always-loaded hot rules</div></div>
+    <div class="stage"><div class="ok">STAGE 2 · OK</div><div class="bold">Tier 2 · Markdown</div><div class="muted">15s watcher · 4h sweep</div></div>
+    <div class="stage"><div class="ok">STAGE 3 · OK</div><div class="bold">${esc(s.backend)} embed</div><div class="muted">${esc(s.embed_model)} (${db.embedding_dim}d)</div></div>
+    <div class="stage"><div class="ok">STAGE 4 · ${db.journal_mode}</div><div class="bold">SQLite FTS5+Vec</div><div class="muted">${s.active_memories} active · ${s.db_size_kb} KB</div></div>
+    <div class="stage"><div class="${g.remote ? 'ok' : 'muted'}">STAGE 5 · ${g.remote ? 'SSH' : 'LOCAL'}</div><div class="bold">Git Vault Sync</div><div class="muted">HEAD ${esc(g.head || 'none')}</div></div>
+  `;
+
+  const act = OVERVIEW.activity_14d || [];
+  const maxC = Math.max(1, ...act.map(a => a.count));
+  document.getElementById("activity-chart").innerHTML = act.map(a => `
+    <div class="kv"><span class="muted">${a.date}</span><span class="pri">${asciiBar(a.count / maxC, 22)}</span><span>${a.count}</span></div>
+  `).join("");
+}
+
+function showRawApi(which) {
+  document.getElementById("api-btn-ov").classList.toggle("active", which === "overview");
+  document.getElementById("api-btn-sr").classList.toggle("active", which === "search");
+  const payload = which === "overview" ? OVERVIEW : (LAST_SEARCH || { note: "Run a search first" });
+  document.getElementById("raw-api-json").textContent = JSON.stringify(payload, null, 2);
+}
+
+// LOGS & SQL
+async function loadSqlTable() {
+  const archived = document.getElementById("sql-archived").value;
+  const data = await api(`/api/atoms?archived=${archived}&limit=250`);
+  document.getElementById("sql-tbody").innerHTML = (data.atoms || []).map(a => `
+    <tr>
+      <td class="muted">#${a.id}</td>
+      <td class="pri">${esc(a.topic)}</td>
+      <td class="muted">${esc(a.source)}</td>
+      <td class="muted">${esc(a.updated_at)}</td>
+      <td class="muted">x${a.merge_count}</td>
+      <td class="muted">${a.access_count}</td>
+      <td>${esc(a.text)}</td>
+    </tr>
+  `).join("") || '<tr><td colspan="7" class="muted">0 rows.</td></tr>';
+}
+
+async function loadLogs() {
+  const data = await api("/api/logs");
+  document.getElementById("logs-dir").textContent = data.logs_dir;
+  const files = data.files || [];
+  document.getElementById("logs-body").innerHTML = files.map(f => `
+    <div style="margin-bottom:10px;">
+      <div class="pri bold">${esc(f.name)} <span class="muted">(${f.size_bytes} B)</span></div>
+      <pre style="padding:8px; background:var(--panel2); border:1px solid var(--border); max-height:180px; overflow:auto;">${esc(f.lines.join("\n") || "(empty)")}</pre>
+    </div>
+  `).join("") || '<div class="muted">No *.log files found in state logs directory yet.</div>';
+}
+
+// Keyboard shortcuts (btop style)
+document.addEventListener("keydown", (e) => {
+  const tag = (e.target && e.target.tagName) || "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  if (e.key === "1") setTab("console");
+  else if (e.key === "2") setTab("vectors");
+  else if (e.key === "3") setTab("vault");
+  else if (e.key === "4") setTab("pipeline");
+  else if (e.key === "5") setTab("logs");
+  else if (e.key === "/") { e.preventDefault(); setTab("console"); document.getElementById("search-q").focus(); }
+  else if (e.key === "r") runBackfill();
+  else if (e.key === "t") toggleTheme();
+});
+
+// Boot
+(async function init() {
+  await loadOverview();
+  const params = new URLSearchParams(window.location.search);
+  const q = params.get("q");
+  if (q) document.getElementById("search-q").value = q;
+  await Promise.all([runSearch(), loadOpenLoops()]);
+  const tab = params.get("tab");
+  if (tab && ["console", "vectors", "vault", "pipeline", "logs"].includes(tab)) {
+    setTab(tab);
+    if (tab === "vectors" && params.get("node")) {
+      const idx = Math.max(0, parseInt(params.get("node"), 10) || 0);
+      await loadVectorSpace();
+      if (VEC_DATA && VEC_DATA.nodes && VEC_DATA.nodes[idx]) {
+        await selectVectorNode(VEC_DATA.nodes[idx].id);
+      }
+    }
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# HTTP Server (Strict Loopback + Host Check + CSRF)
+# ---------------------------------------------------------------------------
+
+def make_handler(csrf_token: str, port: int) -> type[BaseHTTPRequestHandler]:
+    class MemoryWebHandler(BaseHTTPRequestHandler):
+        server_version = "personal-memory-web/1.0"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            # Keep stderr clean unless debugging
+            if os.environ.get("MEMORY_WEB_VERBOSE") == "1":
+                super().log_message(format, *args)
+
+        def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_html(self, html: str, status: int = HTTPStatus.OK) -> None:
+            body = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _check_host(self) -> bool:
+            host = self.headers.get("Host", "")
+            if not _is_allowed_host(host, port):
+                self._send_json({"error": "Forbidden host header"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
+        def _check_csrf(self) -> bool:
+            token = self.headers.get("X-CSRF-Token", "")
+            if not token or not secrets.compare_digest(token, csrf_token):
+                self._send_json({"error": "Invalid or missing CSRF token"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._check_host():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            try:
+                if parsed.path == "/":
+                    self._send_html(render_html(csrf_token, port))
+                elif parsed.path == "/api/overview":
+                    self._send_json(build_overview(port))
+                elif parsed.path == "/api/search":
+                    q = qs.get("q", [""])[0]
+                    topic = qs.get("topic", ["all"])[0]
+                    k = int(qs.get("k", ["12"])[0])
+                    self._send_json(run_search(q, k=k, topic=topic))
+                elif parsed.path == "/api/atoms":
+                    topic = qs.get("topic", ["all"])[0]
+                    archived = int(qs.get("archived", ["0"])[0])
+                    limit = int(qs.get("limit", ["200"])[0])
+                    self._send_json({"atoms": list_atoms(topic=topic, archived=archived, limit=limit)})
+                elif parsed.path == "/api/vectors":
+                    topic = qs.get("topic", ["all"])[0]
+                    threshold = float(qs.get("threshold", ["0.72"])[0])
+                    q = qs.get("q", [""])[0]
+                    self._send_json(build_vector_space(topic=topic, edge_threshold=threshold, query=q))
+                elif parsed.path == "/api/vectors/neighbors":
+                    atom_id = int(qs.get("id", ["0"])[0])
+                    k = int(qs.get("k", ["8"])[0])
+                    self._send_json(get_vector_neighbors(atom_id, k=k))
+                elif parsed.path == "/api/vault/files":
+                    self._send_json({"files": list_vault_files()})
+                elif parsed.path == "/api/vault/file":
+                    rel = qs.get("path", [""])[0]
+                    self._send_json(read_vault_file(rel))
+                elif parsed.path == "/api/open-loops":
+                    self._send_json({"items": parse_open_loops()})
+                elif parsed.path == "/api/logs":
+                    self._send_json(read_logs())
+                else:
+                    self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+            except FileNotFoundError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._check_host() or not self._check_csrf():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(min(length, 65536)) if length > 0 else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+            except json.JSONDecodeError:
+                self._send_json({"error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            try:
+                if parsed.path == "/api/open-loops/toggle":
+                    line_idx = int(body["line"])
+                    expected = str(body.get("text", ""))
+                    self._send_json(toggle_open_loop(line_idx, expected))
+                elif parsed.path == "/api/backfill":
+                    _PCA_CACHE.clear()
+                    self._send_json(memory_store.backfill_from_memory_dir())
+                else:
+                    self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            except (KeyError, ValueError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            except FileNotFoundError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    return MemoryWebHandler
+
+
+def create_server(port: int = DEFAULT_PORT, csrf_token: str | None = None) -> tuple[ThreadingHTTPServer, str]:
+    token = csrf_token or secrets.token_urlsafe(24)
+
+    class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = _ReusableThreadingHTTPServer((LOOPBACK_HOST, port), make_handler(token, port))
+    actual_port = server.server_address[1]
+    # Rebind handler with actual port if port=0 was passed
+    if port == 0:
+        server.RequestHandlerClass = make_handler(token, actual_port)
+    return server, token
+
+
+def _demo_offline_embed(texts: list[str], *, dim: int = 32, **_kwargs: Any) -> list[list[float]]:
+    """Deterministic offline bag-of-words embedding fallback for --demo when Ollama is offline."""
+    vecs: list[list[float]] = []
+    for text in texts:
+        v = [0.0] * dim
+        tokens = re.findall(r"[a-z0-9_-]{3,}", text.lower())
+        for tok in tokens:
+            digest = hashlib.sha256(tok.encode("utf-8")).digest()
+            idx = digest[0] % dim
+            sign = 1.0 if (digest[1] & 1) == 0 else -1.0
+            v[idx] += sign
+        norm = math.sqrt(sum(x * x for x in v)) or 1.0
+        vecs.append([x / norm for x in v])
+    return vecs
+
+
+def setup_demo_environment(*, allow_ollama: bool = True) -> tuple[tempfile.TemporaryDirectory[str], str]:
+    """
+    Create an isolated ephemeral demo vault + state directory outside the engine repo
+    populated from repo/demo/ fixtures and indexed into vectors.db.
+    Returns (TemporaryDirectory, embed_source_label).
+    """
+    engine_root = memory_config.ENGINE_ROOT
+    demo_src = engine_root / "demo"
+    if not (demo_src / "vault").is_dir():
+        raise FileNotFoundError(f"Demo fixtures not found at {demo_src / 'vault'}")
+
+    tmp = tempfile.TemporaryDirectory(prefix="personal-memory-demo-")
+    root = Path(tmp.name)
+    vault_dir = root / "private-memory-vault"
+    state_dir = root / "state"
+    cfg_dir = root / "config"
+    cfg_file = cfg_dir / "config.env"
+
+    shutil.copytree(demo_src / "vault", vault_dir)
+    (state_dir / "logs").mkdir(parents=True, exist_ok=True)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    os.chmod(vault_dir, 0o700)
+    os.chmod(state_dir, 0o700)
+    os.chmod(cfg_dir, 0o700)
+
+    (vault_dir / memory_config.VAULT_MARKER).touch()
+    cfg_file.write_text(
+        f'MEMORY_VAULT="{vault_dir}"\n'
+        f'MEMORY_STATE="{state_dir}"\n'
+        f'MEMORY_EMBED_BACKEND="ollama"\n'
+        f'OLLAMA_EMBED_MODEL="nomic-embed-text"\n',
+        encoding="utf-8",
+    )
+    os.chmod(cfg_file, 0o600)
+
+    # Seed sample watermark and daemon log
+    wm_src = demo_src / "watermark.json"
+    if wm_src.exists():
+        shutil.copy2(wm_src, state_dir / "watermark.json")
+    log_src = demo_src / "sample_consolidator.txt"
+    if log_src.exists():
+        shutil.copy2(log_src, state_dir / "logs" / "consolidator.log")
+
+    # Initialize private Git repo + pre-push guard hook + fictional SSH origin
+    git_env = dict(os.environ)
+    git_env["GIT_AUTHOR_NAME"] = "Alex Demo"
+    git_env["GIT_AUTHOR_EMAIL"] = "alex@example.invalid"
+    git_env["GIT_COMMITTER_NAME"] = "Alex Demo"
+    git_env["GIT_COMMITTER_EMAIL"] = "alex@example.invalid"
+    subprocess.run(["git", "-C", str(vault_dir), "init", "-b", "main"], capture_output=True, check=False)
+    hook_src = engine_root / "templates" / "pre-push-vault-guard.sh"
+    if hook_src.exists():
+        hook_dst = vault_dir / ".git" / "hooks" / "pre-push"
+        hook_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(hook_src, hook_dst)
+        os.chmod(hook_dst, 0o755)
+    subprocess.run(["git", "-C", str(vault_dir), "add", "-A"], capture_output=True, check=False)
+    subprocess.run(
+        ["git", "-C", str(vault_dir), "commit", "-m", "Seed canned demo memory vault"],
+        env=git_env,
+        capture_output=True,
+        check=False,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(vault_dir),
+            "remote",
+            "add",
+            "origin",
+            "ssh://homelab.local/home/user/.local/share/private-memory-vault.git",
+        ],
+        capture_output=True,
+        check=False,
+    )
+
+    os.environ["MEMORY_CONFIG_FILE"] = str(cfg_file)
+    os.environ["MEMORY_VAULT"] = str(vault_dir)
+    os.environ["MEMORY_STATE"] = str(state_dir)
+    _PCA_CACHE.clear()
+
+    embed_source = "ollama (nomic-embed-text)"
+    if allow_ollama:
+        try:
+            memory_store.backfill_from_memory_dir()
+            return tmp, embed_source
+        except Exception:
+            pass
+
+    # Offline fallback: patch embed_texts for the lifetime of this demo session
+    memory_store.embed_texts = _demo_offline_embed  # type: ignore[assignment]
+    memory_store.backfill_from_memory_dir()
+    return tmp, "offline deterministic fallback (Ollama not reachable)"
+
+
+def _pid_file_path() -> Path | None:
+    try:
+        return memory_config.resolve_paths().state_dir / "memory_web.pid"
+    except Exception:
+        return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def find_running_web_pids(*, pid_file: Path | None = None) -> list[int]:
+    """Return running PIDs for memory_web.py (excluding the current process)."""
+    self_pid = os.getpid()
+    pids: set[int] = set()
+
+    pf = pid_file if pid_file is not None else _pid_file_path()
+    if pf is not None and pf.exists():
+        try:
+            raw = pf.read_text(encoding="utf-8").strip()
+            pid = int(raw.splitlines()[0].strip())
+            if pid != self_pid and _is_pid_alive(pid):
+                pids.add(pid)
+        except (ValueError, OSError):
+            pass
+
+    pgrep = shutil.which("pgrep")
+    if pgrep:
+        res = subprocess.run([pgrep, "-f", "memory_web\\.py"], capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    pid = int(line)
+                except ValueError:
+                    continue
+                if pid != self_pid and _is_pid_alive(pid):
+                    pids.add(pid)
+    return sorted(pids)
+
+
+def stop_running_web_servers(*, pid_file: Path | None = None, timeout: float = 3.0) -> list[int]:
+    """Send SIGTERM (then SIGKILL if needed) to running memory_web.py instances."""
+    pf = pid_file if pid_file is not None else _pid_file_path()
+    pids = find_running_web_pids(pid_file=pf)
+    stopped: list[int] = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped.append(pid)
+        except ProcessLookupError:
+            pass
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not any(_is_pid_alive(pid) for pid in stopped):
+            break
+        time.sleep(0.05)
+
+    for pid in stopped:
+        if _is_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    if pf is not None and pf.exists():
+        try:
+            pf.unlink()
+        except OSError:
+            pass
+    return stopped
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Localhost-only btop TUI web dashboard for personal-memory")
+    parser.add_argument("--port", type=int, default=None, help=f"Loopback port (default: {DEFAULT_PORT})")
+    parser.add_argument("--open", action="store_true", help="Open dashboard in default browser on startup")
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run against an ephemeral canned demo vault (never touches your real vault)",
+    )
+    parser.add_argument("--stop", action="store_true", help="Stop any running memory_web.py server and exit")
+    parser.add_argument("--status", action="store_true", help="Check whether memory_web.py is running and exit")
+    args = parser.parse_args()
+
+    if args.status:
+        pids = find_running_web_pids()
+        if pids:
+            print(f"personal-memory web console is running (PID(s): {', '.join(map(str, pids))})")
+            raise SystemExit(0)
+        print("personal-memory web console is not running.")
+        raise SystemExit(1)
+
+    if args.stop:
+        stopped = stop_running_web_servers()
+        if stopped:
+            print(f"Stopped personal-memory web console (PID(s): {', '.join(map(str, stopped))}).")
+        else:
+            print("personal-memory web console is not running.")
+        return
+
+    demo_tmp: tempfile.TemporaryDirectory[str] | None = None
+    embed_source = ""
+    if args.demo:
+        demo_tmp, embed_source = setup_demo_environment()
+
+    pid_file: Path | None = None
+    try:
+        # Validate XDG vault boundaries upfront
+        paths = memory_config.resolve_paths()
+        requested_port = DEFAULT_PORT if args.port is None else args.port
+        try:
+            server, _ = create_server(port=requested_port)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE and args.demo and args.port is None:
+                server, _ = create_server(port=0)
+            elif exc.errno == errno.EADDRINUSE:
+                print(
+                    f"Port {requested_port} is already in use. "
+                    f"Run `python3 scripts/memory_web.py --stop` or choose another port with `--port {requested_port + 1}`.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+            else:
+                raise
+        url = f"http://{LOOPBACK_HOST}:{server.server_address[1]}/"
+
+        if not args.demo:
+            paths.state_dir.mkdir(parents=True, exist_ok=True)
+            pid_file = paths.state_dir / "memory_web.pid"
+            pid_file.write_text(f"{os.getpid()}\n{server.server_address[1]}\n", encoding="utf-8")
+
+        def _handle_stop_signal(_signum: int, _frame: Any) -> None:
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _handle_stop_signal)
+
+        if args.demo:
+            print(f"[DEMO MODE] personal-memory web console listening on {url} (loopback only)")
+            print("  data:  ephemeral canned fixtures (your real vault is untouched)")
+            print(f"  embed: {embed_source}")
+        else:
+            print(f"personal-memory web console listening on {url} (loopback only)")
+        print(f"  vault: {paths.vault_dir}")
+        print(f"  state: {paths.state_dir}")
+        print("Press Ctrl+C or run `python3 scripts/memory_web.py --stop` to stop.")
+
+        if args.open:
+            webbrowser.open(url)
+
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nShutting down.")
+        finally:
+            server.server_close()
+    finally:
+        if pid_file is not None and pid_file.exists():
+            try:
+                pid_file.unlink()
+            except OSError:
+                pass
+        if demo_tmp is not None:
+            demo_tmp.cleanup()
+
+
+if __name__ == "__main__":
+    main()

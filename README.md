@@ -1,6 +1,6 @@
 # personal-memory
 
-Local-first personal memory maintained by AI agents — a 3-tier Markdown vault, hybrid SQLite FTS5 + local Ollama vector search via MCP, a watermarked background consolidator sidecar, and optional private Mac-to-Mac Git-over-SSH sync.
+Local-first personal memory maintained by AI agents — a 3-tier Markdown vault, hybrid SQLite FTS5 + local Ollama vector search via MCP, a watermarked background consolidator sidecar, and optional private machine-to-machine Git-over-SSH sync (macOS & Linux).
 
 Zero pip/npm dependencies (pure Python 3.12 stdlib + local Ollama `nomic-embed-text`).
 
@@ -40,28 +40,57 @@ Zero pip/npm dependencies (pure Python 3.12 stdlib + local Ollama `nomic-embed-t
 - Python 3.12+
 - [Ollama](https://ollama.com/) running locally (`ollama pull nomic-embed-text`)
 
-### 2. Clone & Initialize Your Private Vault
+### 2. Clone & Run the Interactive Installer
 ```bash
 git clone https://github.com/wblakecaldwell/personal-memory.git ~/Projects/personal-memory
 cd ~/Projects/personal-memory
-./scripts/init-vault.sh
+./install.py
 ```
 
-`init-vault.sh` creates `~/.config/personal-memory/config.env`, seeds `~/.local/share/private-memory-vault/` with starter Markdown templates and the GitHub-blocking `pre-push` hook, creates `~/.local/state/private-memory-vault/`, runs the initial `backfill`, and prints the MCP config snippet to paste into your agent's `mcp_config.json`.
+`./install.py` is a zero-dependency interactive CLI installer that handles the complete setup in one pass:
+- Creates `~/.config/personal-memory/config.env` (`chmod 600`), `~/.local/share/private-memory-vault/` (`chmod 700`), and `~/.local/state/private-memory-vault/` (`chmod 700`).
+- Seeds starter Markdown templates and installs the GitHub-blocking `pre-push` hook.
+- Pulls Ollama `nomic-embed-text`, builds the initial Tier-3 vector store (`backfill`), and initializes the consolidator watermark.
+- Registers the `personal-memory` MCP server in `~/.gemini/config/mcp_config.json` (merging cleanly with existing servers).
+- Installs the global public-repo privacy rule in `~/.gemini/config/rules/memory_privacy.md`.
+- Installs the Antigravity consolidator sidecar in `~/.gemini/config/sidecars/memory-consolidator/sidecar.json` (4h transcript sweep + 15s Markdown watcher).
+- Optionally configures private machine-to-machine Git-over-SSH sync.
 
-### 3. Enable the Consolidator Sidecar (Optional)
-Copy `templates/sidecar.json.example` (updating paths to your local Python and engine path) into `~/.gemini/config/sidecars/memory-consolidator/sidecar.json` to run the 4-hour transcript sweep + 15-second Markdown watcher automatically.
+Useful flags:
+```bash
+./install.py --dry-run   # Preview every change without touching disk
+./install.py --yes       # Non-interactive install with defaults
+./install.py --doctor    # Verify vault, permissions, Ollama, MCP, rule, and sidecar health
+```
 
-## Optional: Private Mac-to-Mac Sync Over SSH (No Cloud / No GitHub)
+![Interactive installer setup](docs/screenshots/install-interactive.png)
 
-If you run an always-on secondary Mac (e.g., a spare MacBook or Mac mini) for scheduled proactive agents:
+> See **[docs/installer.md](docs/installer.md)** for a full walkthrough, re-run/upgrade behavior, CLI flags, and `--doctor` health checks. *(Prefer a minimal vault-only setup without Antigravity integrations? You can still run `./scripts/init-vault.sh` directly.)*
 
-1. Clone this public engine repo on the secondary Mac at `~/Projects/personal-memory`.
-2. From your primary Mac, run:
+## Localhost Web Console (btop TUI)
+
+Inspect your private vault, live hybrid search, open loops, 2D PCA vector space, pipeline telemetry, and SQLite/daemon logs in a browser — pure Python stdlib, 100% offline, and strictly bound to `127.0.0.1` (with `Host` header validation and per-session CSRF tokens):
+
+```bash
+python3 scripts/memory_web.py --demo --open   # Try it immediately with canned demo data
+python3 scripts/memory_web.py --open          # Inspect your own private vault (127.0.0.1:8765)
+python3 scripts/memory_web.py --stop          # Stop any running web console instance
+```
+
+![Web Console overview and hybrid search](docs/screenshots/web-console.png)
+
+> See **[docs/web-console.md](docs/web-console.md)** for a full walkthrough of all 5 tabs (Console, Vector Space, Vault, Pipeline, Logs & SQL), keyboard shortcuts, and security guardrails.
+
+## Optional: Private Machine-to-Machine Sync Over SSH (No Cloud / No GitHub)
+
+If you run an always-on secondary machine (Linux or macOS — e.g., a home server, spare laptop, or mini PC) for scheduled proactive agents:
+
+1. Clone this public engine repo on the secondary machine at `~/Projects/personal-memory`.
+2. From your primary machine, run:
    ```bash
-   ./scripts/setup-ssh-origin.sh user@secondary-mac.local
+   ./scripts/setup-ssh-origin.sh user@secondary-host.local
    ```
-   This creates a private bare Git repo on the secondary Mac (`~/.local/share/private-memory-vault.git`), pushes your vault over SSH, clones its working copy, pulls `nomic-embed-text`, registers the MCP server, and installs a 15-minute `launchd` sync agent.
+   This creates a private bare Git repo on the secondary host (`~/.local/share/private-memory-vault.git`), pushes your vault over SSH, clones its working copy, pulls `nomic-embed-text`, and registers the MCP server. On macOS, `bootstrap-secondary.sh` also installs a 15-minute `launchd` sync agent (`templates/launchd/`); on Linux, schedule `scripts/sync-secondary.sh` via `cron` or a `systemd` user timer.
 
 ## Running Tests
 
