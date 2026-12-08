@@ -1,6 +1,6 @@
 # personal-memory
 
-Local-first personal memory maintained by AI agents — a 3-tier Markdown vault, hybrid SQLite FTS5 + local Ollama vector search via MCP, a watermarked background consolidator sidecar, and optional private Mac-to-Mac Git-over-SSH sync.
+Local-first personal memory maintained by AI agents — a 3-tier Markdown vault, hybrid SQLite FTS5 + local Ollama vector search via MCP, a watermarked background consolidator sidecar, and optional private machine-to-machine Git-over-SSH sync (macOS & Linux).
 
 Zero pip/npm dependencies (pure Python 3.12 stdlib + local Ollama `nomic-embed-text`).
 
@@ -54,7 +54,7 @@ cd ~/Projects/personal-memory
 - Registers the `personal-memory` MCP server in `~/.gemini/config/mcp_config.json` (merging cleanly with existing servers).
 - Installs the global public-repo privacy rule in `~/.gemini/config/rules/memory_privacy.md`.
 - Installs the Antigravity consolidator sidecar in `~/.gemini/config/sidecars/memory-consolidator/sidecar.json` (4h transcript sweep + 15s Markdown watcher).
-- Optionally configures private Mac-to-Mac Git-over-SSH sync.
+- Optionally configures private machine-to-machine Git-over-SSH sync.
 
 Useful flags:
 ```bash
@@ -79,16 +79,16 @@ Useful flags:
 
 *(Prefer a minimal vault-only setup without Antigravity integrations? You can still run `./scripts/init-vault.sh` directly.)*
 
-## Optional: Private Mac-to-Mac Sync Over SSH (No Cloud / No GitHub)
+## Optional: Private Machine-to-Machine Sync Over SSH (No Cloud / No GitHub)
 
-If you run an always-on secondary Mac (e.g., a spare MacBook or Mac mini) for scheduled proactive agents:
+If you run an always-on secondary machine (Linux or macOS — e.g., a home server, spare laptop, or mini PC) for scheduled proactive agents:
 
-1. Clone this public engine repo on the secondary Mac at `~/Projects/personal-memory`.
-2. From your primary Mac, run:
+1. Clone this public engine repo on the secondary machine at `~/Projects/personal-memory`.
+2. From your primary machine, run:
    ```bash
-   ./scripts/setup-ssh-origin.sh user@secondary-mac.local
+   ./scripts/setup-ssh-origin.sh user@secondary-host.local
    ```
-   This creates a private bare Git repo on the secondary Mac (`~/.local/share/private-memory-vault.git`), pushes your vault over SSH, clones its working copy, pulls `nomic-embed-text`, registers the MCP server, and installs a 15-minute `launchd` sync agent.
+   This creates a private bare Git repo on the secondary host (`~/.local/share/private-memory-vault.git`), pushes your vault over SSH, clones its working copy, pulls `nomic-embed-text`, and registers the MCP server. On macOS, `bootstrap-secondary.sh` also installs a 15-minute `launchd` sync agent (`templates/launchd/`); on Linux, schedule `scripts/sync-secondary.sh` via `cron` or a `systemd` user timer.
 
 ## Running Tests
 
