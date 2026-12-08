@@ -776,7 +776,7 @@ def configure_interactive(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -
 
     ui.write()
     plan.run_backfill = ui.prompt_bool(
-        "Refresh Tier-3 vector store (backfill + watermark)"
+        "Refresh Tier-3 vector store (backfill; preserves existing watermark)"
         if existing["vectors_db"]
         else "Build initial Tier-3 vector store (backfill + watermark)",
         default=bool(plan.embed_backend == "gemini" or env_info.get("ollama_running")),
@@ -1004,8 +1004,12 @@ def execute_install(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> dict
         ui.skip("Ollama model pull", "skipped or not needed")
 
     if plan.run_backfill:
+        wm_path = plan.state_dir / "watermark.json"
         if plan.dry_run:
-            ui.skip("Would run Tier-3 backfill & initialize consolidator watermark")
+            if wm_path.exists():
+                ui.skip("Would run Tier-3 backfill (preserving existing consolidator watermark)")
+            else:
+                ui.skip("Would run Tier-3 backfill & initialize consolidator watermark")
             results["backfill"] = "dry-run"
         else:
             sub_env = dict(os.environ)
@@ -1013,11 +1017,14 @@ def execute_install(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> dict
             try:
                 with ui.spinner("Building Tier-3 hybrid vector + FTS5 index (backfill)"):
                     _run_cmd([plan.python_bin, str(SCRIPTS_DIR / "memory_store.py"), "backfill"], env=sub_env)
-                with ui.spinner("Initializing consolidator watermark"):
-                    _run_cmd(
-                        [plan.python_bin, str(SCRIPTS_DIR / "memory-consolidator.py"), "--init-watermark"],
-                        env=sub_env,
-                    )
+                if wm_path.exists():
+                    ui.skip("Consolidator watermark already exists (preserved)", _abbrev_home(wm_path))
+                else:
+                    with ui.spinner("Initializing consolidator watermark"):
+                        _run_cmd(
+                            [plan.python_bin, str(SCRIPTS_DIR / "memory-consolidator.py"), "--init-watermark"],
+                            env=sub_env,
+                        )
                 results["backfill"] = "ok"
             except subprocess.CalledProcessError as exc:
                 err_tail = (exc.stderr or exc.stdout or "").strip().splitlines()

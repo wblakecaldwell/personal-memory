@@ -345,6 +345,57 @@ class InstallerTestCase(unittest.TestCase):
             with mock.patch.object(install, "check_ollama_models", return_value=(True, ["nomic-embed-text:latest"])):
                 self.assertEqual(install.run_doctor(install.UI(color=False, stream=io.StringIO()), plan_ld), 0)
 
+    def test_backfill_preserves_existing_watermark(self) -> None:
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vault = root / "vault"
+            state = root / "state"
+            cfg = root / "config" / "config.env"
+            gemini = root / "gemini"
+
+            plan = install.InstallPlan(
+                engine_root=ENGINE_ROOT,
+                python_bin=sys.executable,
+                config_file=cfg,
+                vault_dir=vault,
+                state_dir=state,
+                gemini_dir=gemini,
+                install_ollama_model=False,
+                run_backfill=True,
+            )
+
+            called_cmds: list[list[str]] = []
+
+            def fake_run_cmd(cmd: list[str], env: dict[str, str] | None = None, check: bool = True) -> Any:
+                called_cmds.append(cmd)
+                if "--init-watermark" in cmd:
+                    (state / "watermark.json").write_text('{"conv-old": 10}\n', encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            # First install (no watermark.json yet) -> runs backfill AND --init-watermark
+            with mock.patch.object(install, "_run_cmd", side_effect=fake_run_cmd):
+                install.execute_install(
+                    install.UI(color=False, stream=io.StringIO()),
+                    plan,
+                    {"ollama_bin": None, "ollama_running": False, "ollama_models": []},
+                )
+            self.assertTrue(any("backfill" in c for c in called_cmds))
+            self.assertTrue(any("--init-watermark" in c for c in called_cmds))
+
+            # Second install (watermark.json already exists) -> runs backfill, skips --init-watermark
+            called_cmds.clear()
+            with mock.patch.object(install, "_run_cmd", side_effect=fake_run_cmd):
+                install.execute_install(
+                    install.UI(color=False, stream=io.StringIO()),
+                    plan,
+                    {"ollama_bin": None, "ollama_running": False, "ollama_models": []},
+                )
+            self.assertTrue(any("backfill" in c for c in called_cmds))
+            self.assertFalse(any("--init-watermark" in c for c in called_cmds))
+            self.assertEqual(json.loads((state / "watermark.json").read_text(encoding="utf-8")), {"conv-old": 10})
+
 
 if __name__ == "__main__":
     unittest.main()
