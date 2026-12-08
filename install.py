@@ -1,0 +1,1385 @@
+#!/usr/bin/env python3
+"""
+Rich, zero-dependency interactive CLI installer for personal-memory.
+
+Sets up:
+  1. XDG-isolated private config, vault, and runtime state (with 0700/0600 perms)
+  2. Private Git vault + starter Markdown templates + GitHub-blocking pre-push hook
+  3. Ollama embedding model pull + initial Tier-3 vector backfill & watermark init
+  4. Antigravity MCP server registration (~/.gemini/config/mcp_config.json)
+  5. Global public-repo privacy rule (~/.gemini/config/rules/memory_privacy.md)
+  6. Antigravity consolidator sidecar (~/.gemini/config/sidecars/memory-consolidator/sidecar.json)
+  7. Optional localhost web console (Antigravity sidecar or macOS launchd LaunchAgent, 127.0.0.1 only)
+  8. Optional private Mac-to-Mac Git-over-SSH sync
+
+Pure Python 3.12+ standard library. Safe to re-run (idempotent).
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import plistlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator
+
+ENGINE_ROOT = Path(__file__).resolve().parent
+SCRIPTS_DIR = ENGINE_ROOT / "scripts"
+TEMPLATES_DIR = ENGINE_ROOT / "templates"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import memory_config  # noqa: E402
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def _display_width(text: str) -> int:
+    return len(strip_ansi(text))
+
+
+def _abbrev_home(path: Path | str) -> str:
+    raw = str(path)
+    home = str(Path.home())
+    if raw == home:
+        return "~"
+    if raw.startswith(home + os.sep):
+        return "~" + raw[len(home) :]
+    return raw
+
+
+class UI:
+    """Zero-dependency ANSI + Unicode terminal UI helper."""
+
+    def __init__(self, *, color: bool | None = None, stream: Any = None) -> None:
+        self.stream = stream if stream is not None else sys.stdout
+        if color is None:
+            is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
+            no_color = bool(os.environ.get("NO_COLOR", "").strip())
+            self.color = is_tty and not no_color and os.environ.get("TERM") != "dumb"
+        else:
+            self.color = color
+        self.is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        cols = shutil.get_terminal_size((84, 24)).columns
+        self.width = max(64, min(92, cols))
+
+    def _s(self, code: str, text: str) -> str:
+        if not self.color:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    def bold(self, text: str) -> str:
+        return self._s("1", text)
+
+    def dim(self, text: str) -> str:
+        return self._s("38;5;245", text)
+
+    def cyan(self, text: str) -> str:
+        return self._s("38;5;81", text)
+
+    def accent(self, text: str) -> str:
+        return self._s("38;5;141", text)
+
+    def green(self, text: str) -> str:
+        return self._s("38;5;78", text)
+
+    def yellow(self, text: str) -> str:
+        return self._s("38;5;214", text)
+
+    def red(self, text: str) -> str:
+        return self._s("38;5;203", text)
+
+    def white(self, text: str) -> str:
+        return self._s("1;97", text)
+
+    def write(self, text: str = "") -> None:
+        print(text, file=self.stream, flush=True)
+
+    def banner(self, mode_label: str) -> None:
+        inner = self.width - 2
+        top = self.accent("╭" + "─" * inner + "╮")
+        bot = self.accent("╰" + "─" * inner + "╯")
+
+        def line(content: str) -> str:
+            pad = max(0, inner - _display_width(content))
+            return f"{self.accent('│')}{content}{' ' * pad}{self.accent('│')}"
+
+        pill = self._s("1;38;5;16;48;5;81", f" {mode_label} ") if self.color else f"[{mode_label}]"
+        title_left = f"  {self.white('◆ personal-memory')}  {self.dim('installer')}"
+        gap = max(2, inner - _display_width(title_left) - _display_width(pill) - 2)
+        header_row = f"{title_left}{' ' * gap}{pill}  "
+        subtitle = f"  {self.dim('Local-first 3-tier AI memory · Hybrid FTS5 + Ollama · MCP · Sidecar')}"
+
+        self.write()
+        self.write(top)
+        self.write(line(header_row))
+        self.write(line(subtitle))
+        self.write(bot)
+
+    def section(self, index: int, total: int, title: str) -> None:
+        prefix = f"── [{index}/{total}] {title} "
+        fill = max(4, self.width - len(prefix))
+        self.write()
+        self.write(f"{self.cyan('──')} {self.accent(f'[{index}/{total}]')} {self.white(title)} {self.dim('─' * fill)}")
+
+    def panel(self, title: str, rows: list[tuple[str, str]], *, border: str = "cyan") -> None:
+        color_fn = getattr(self, border, self.cyan)
+        inner = self.width - 2
+        title_seg = f" {title} "
+        top_fill = max(2, inner - len(title_seg) - 1)
+        self.write()
+        self.write(color_fn(f"╭─{title_seg}{'─' * top_fill}╮"))
+
+        key_w = max((len(k) for k, _ in rows), default=0)
+        key_w = min(key_w, 22)
+
+        for k, v in rows:
+            if not k and not v:
+                self.write(f"{color_fn('│')}{' ' * inner}{color_fn('│')}")
+                continue
+            if not k:
+                content = f"  {v}"
+            else:
+                label = self.dim(f"{k:<{key_w}}")
+                content = f"  {label}  {v}"
+            w = _display_width(content)
+            if w > inner - 1:
+                # Truncate gracefully with breathing room before the right border
+                plain = strip_ansi(content)
+                content = plain[: inner - 2] + "…"
+                w = len(content)
+            pad = max(0, inner - w)
+            self.write(f"{color_fn('│')}{content}{' ' * pad}{color_fn('│')}")
+
+        self.write(color_fn("╰" + "─" * inner + "╯"))
+
+    def ok(self, label: str, detail: str = "") -> None:
+        suffix = f"  {self.dim(detail)}" if detail else ""
+        self.write(f"  {self.green('✓')}  {label}{suffix}")
+
+    def skip(self, label: str, detail: str = "") -> None:
+        suffix = f"  {self.dim(detail)}" if detail else ""
+        self.write(f"  {self.dim('•')}  {self.dim(label)}{suffix}")
+
+    def warn(self, label: str, detail: str = "") -> None:
+        suffix = f"  {self.dim(detail)}" if detail else ""
+        self.write(f"  {self.yellow('▲')}  {self.yellow(label)}{suffix}")
+
+    def err(self, label: str, detail: str = "") -> None:
+        suffix = f"  {self.dim(detail)}" if detail else ""
+        self.write(f"  {self.red('✗')}  {self.red(label)}{suffix}")
+
+    def info(self, text: str) -> None:
+        self.write(f"  {self.dim(text)}")
+
+    @contextmanager
+    def spinner(self, label: str) -> Iterator[None]:
+        start = time.monotonic()
+        if not self.is_tty:
+            self.write(f"  …  {label}")
+            try:
+                yield
+            except Exception:
+                self.err(label, f"failed after {time.monotonic() - start:.1f}s")
+                raise
+            else:
+                self.ok(label, f"{time.monotonic() - start:.1f}s")
+            return
+
+        stop_event = threading.Event()
+
+        def _spin() -> None:
+            idx = 0
+            while not stop_event.is_set():
+                frame = self.cyan(SPINNER_FRAMES[idx % len(SPINNER_FRAMES)])
+                elapsed = self.dim(f"{time.monotonic() - start:.1f}s")
+                self.stream.write(f"\r  {frame}  {label}  {elapsed}   ")
+                self.stream.flush()
+                idx += 1
+                stop_event.wait(0.08)
+
+        thread = threading.Thread(target=_spin, daemon=True)
+        thread.start()
+        try:
+            yield
+        except Exception:
+            stop_event.set()
+            thread.join(timeout=0.5)
+            self.stream.write("\r" + " " * self.width + "\r")
+            self.stream.flush()
+            self.err(label, f"failed after {time.monotonic() - start:.1f}s")
+            raise
+        else:
+            stop_event.set()
+            thread.join(timeout=0.5)
+            self.stream.write("\r" + " " * self.width + "\r")
+            self.stream.flush()
+            self.ok(label, f"{time.monotonic() - start:.1f}s")
+
+    def prompt_text(self, label: str, default: str = "", *, secret: bool = False, tag: str = "") -> str:
+        if default and not secret:
+            if tag:
+                hint = f" {self.dim('[')}{self.green(tag + ':')} {self.dim(default + ']')}"
+            else:
+                hint = f" {self.dim(f'[{default}]')}"
+        else:
+            hint = ""
+        prompt = f"  {self.cyan('?')}  {self.bold(label)}{hint}: "
+        try:
+            if secret:
+                raw = getpass.getpass(prompt)
+            else:
+                raw = input(prompt)
+        except EOFError:
+            return default
+        val = raw.strip()
+        return val if val else default
+
+    def prompt_bool(self, label: str, *, default: bool = True, hint: str = "") -> bool:
+        yn = "Y/n" if default else "y/N"
+        extra = f" {self.dim(f'({hint})')}" if hint else ""
+        prompt = f"  {self.cyan('?')}  {self.bold(label)}{extra} {self.dim(f'[{yn}]')}: "
+        try:
+            raw = input(prompt).strip().lower()
+        except EOFError:
+            return default
+        if not raw:
+            return default
+        if raw in ("y", "yes", "1", "true"):
+            return True
+        if raw in ("n", "no", "0", "false"):
+            return False
+        return default
+
+    def prompt_choice(
+        self,
+        label: str,
+        options: list[tuple[str, str]],
+        *,
+        default_idx: int = 0,
+        default_label: str = "default",
+    ) -> str:
+        self.write(f"  {self.cyan('?')}  {self.bold(label)}")
+        for i, (value, desc) in enumerate(options, start=1):
+            marker = self.cyan("●") if i - 1 == default_idx else self.dim("○")
+            if i - 1 == default_idx:
+                tag_text = f" ({default_label})"
+                default_tag = self.green(tag_text) if default_label == "current" else self.dim(tag_text)
+            else:
+                default_tag = ""
+            self.write(f"       {marker} {self.white(str(i))}. {value}{default_tag}  {self.dim(desc)}")
+        raw = self.prompt_text("Select option", str(default_idx + 1), tag="current" if default_label == "current" else "")
+        try:
+            idx = int(raw) - 1
+            if 0 <= idx < len(options):
+                return options[idx][0]
+        except ValueError:
+            for value, _ in options:
+                if raw.lower() == value.lower():
+                    return value
+        return options[default_idx][0]
+
+
+@dataclass
+class InstallPlan:
+    engine_root: Path
+    python_bin: str
+    config_file: Path
+    vault_dir: Path
+    state_dir: Path
+    gemini_dir: Path
+    embed_backend: str = "ollama"
+    ollama_embed_model: str = "nomic-embed-text"
+    ollama_chat_model: str = ""
+    gemini_api_key: str = ""
+    overwrite_config: bool = False
+    install_ollama_model: bool = True
+    run_backfill: bool = True
+    install_mcp: bool = True
+    install_privacy_rule: bool = True
+    install_sidecar: bool = True
+    web_console_mode: str = "none"  # "none" | "sidecar" | "launchd"
+    web_port: int = 8787
+    launch_agents_dir: Path | None = None
+    ssh_target: str = ""
+    dry_run: bool = False
+
+    @property
+    def mcp_config_path(self) -> Path:
+        return self.gemini_dir / "mcp_config.json"
+
+    @property
+    def privacy_rule_path(self) -> Path:
+        return self.gemini_dir / "rules" / "memory_privacy.md"
+
+    @property
+    def sidecar_config_path(self) -> Path:
+        return self.gemini_dir / "sidecars" / "memory-consolidator" / "sidecar.json"
+
+    @property
+    def web_sidecar_config_path(self) -> Path:
+        return self.gemini_dir / "sidecars" / "memory-web" / "sidecar.json"
+
+    @property
+    def web_launchd_label(self) -> str:
+        return f"com.{getpass.getuser()}.personal-memory-web"
+
+    @property
+    def web_launchd_plist_path(self) -> Path:
+        base = self.launch_agents_dir or (Path.home() / "Library" / "LaunchAgents")
+        return base / f"{self.web_launchd_label}.plist"
+
+
+def detect_python_bin() -> str:
+    override = os.environ.get("MEMORY_PYTHON", "").strip()
+    if override:
+        return override
+    if sys.version_info >= (3, 12) and sys.executable:
+        return sys.executable
+    for candidate in ("python3.12", "python3.13", "python3"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return sys.executable or "python3"
+
+
+def default_paths() -> tuple[Path, Path, Path, Path]:
+    cfg = memory_config.get_config_file()
+    existing = memory_config.load_config_env(cfg)
+
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    fallback_vault = str((Path(xdg_data).expanduser() if xdg_data else Path.home() / ".local" / "share") / "private-memory-vault")
+    fallback_state = str((Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state") / "private-memory-vault")
+
+    vault = Path(os.path.expandvars(os.environ.get("MEMORY_VAULT") or existing.get("MEMORY_VAULT") or fallback_vault)).expanduser()
+    state = Path(os.path.expandvars(os.environ.get("MEMORY_STATE") or existing.get("MEMORY_STATE") or fallback_state)).expanduser()
+    gemini_dir = Path(os.environ.get("GEMINI_CONFIG_DIR") or (Path.home() / ".gemini" / "config")).expanduser()
+    return cfg, vault, state, gemini_dir
+
+
+def check_ollama_models(base_url: str = "http://localhost:11434", timeout: float = 2.5) -> tuple[bool, list[str]]:
+    url = base_url.rstrip("/") + "/api/tags"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        models = [str(m.get("name", "")) for m in data.get("models", []) if isinstance(m, dict)]
+        return True, models
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+        return False, []
+
+
+def ollama_has_model(models: list[str], target: str) -> bool:
+    for name in models:
+        if name == target or name.startswith(target + ":"):
+            return True
+    return False
+
+
+def _atomic_write_text(path: Path, content: str, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    if mode is not None:
+        os.chmod(tmp, mode)
+    tmp.replace(path)
+
+
+def _render_config_env(plan: InstallPlan) -> str:
+    lines = [
+        "# personal-memory configuration (local per-machine, never commit to Git)",
+        f'MEMORY_VAULT="{plan.vault_dir}"',
+        f'MEMORY_STATE="{plan.state_dir}"',
+        f'MEMORY_EMBED_BACKEND="{plan.embed_backend}"',
+        f'OLLAMA_EMBED_MODEL="{plan.ollama_embed_model}"',
+    ]
+    if plan.ollama_chat_model:
+        lines.append(f'OLLAMA_CHAT_MODEL="{plan.ollama_chat_model}"')
+    if plan.gemini_api_key:
+        lines.append(f'GEMINI_API_KEY="{plan.gemini_api_key}"')
+    return "\n".join(lines) + "\n"
+
+
+def build_mcp_entry(plan: InstallPlan) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "command": plan.python_bin,
+        "args": ["-u", str(plan.engine_root / "scripts" / "memory_mcp.py")],
+    }
+    default_cfg = (Path.home() / ".config" / "personal-memory" / "config.env").resolve()
+    if plan.config_file.resolve() != default_cfg:
+        entry["env"] = {"MEMORY_CONFIG_FILE": str(plan.config_file)}
+    return entry
+
+
+def build_sidecar_config(plan: InstallPlan) -> dict[str, Any]:
+    template_path = plan.engine_root / "templates" / "sidecar.json.example"
+    data = json.loads(template_path.read_text(encoding="utf-8"))
+    data["command"] = plan.python_bin
+    data["args"] = [
+        "-u",
+        str(plan.engine_root / "scripts" / "memory-consolidator.py"),
+        "--daemon",
+    ]
+    default_cfg = (Path.home() / ".config" / "personal-memory" / "config.env").resolve()
+    if plan.config_file.resolve() != default_cfg:
+        env = dict(data.get("env") or {})
+        env["MEMORY_CONFIG_FILE"] = str(plan.config_file)
+        data["env"] = env
+    return data
+
+
+def build_web_sidecar_config(plan: InstallPlan) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "display_name": "Personal Memory Web Console",
+        "description": f"Localhost-only btop TUI dashboard for personal-memory (http://127.0.0.1:{plan.web_port}/).",
+        "command": plan.python_bin,
+        "args": [
+            "-u",
+            str(plan.engine_root / "scripts" / "memory_web.py"),
+            "--port",
+            str(plan.web_port),
+        ],
+        "restart_policy": "always",
+    }
+    default_cfg = (Path.home() / ".config" / "personal-memory" / "config.env").resolve()
+    if plan.config_file.resolve() != default_cfg:
+        data["env"] = {"MEMORY_CONFIG_FILE": str(plan.config_file)}
+    return data
+
+
+def build_web_launchd_plist(plan: InstallPlan) -> bytes:
+    env_vars: dict[str, str] = {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    }
+    default_cfg = (Path.home() / ".config" / "personal-memory" / "config.env").resolve()
+    if plan.config_file.resolve() != default_cfg:
+        env_vars["MEMORY_CONFIG_FILE"] = str(plan.config_file)
+    plist_obj: dict[str, Any] = {
+        "Label": plan.web_launchd_label,
+        "ProgramArguments": [
+            plan.python_bin,
+            "-u",
+            str(plan.engine_root / "scripts" / "memory_web.py"),
+            "--port",
+            str(plan.web_port),
+        ],
+        "EnvironmentVariables": env_vars,
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(plan.state_dir / "logs" / "web.out.log"),
+        "StandardErrorPath": str(plan.state_dir / "logs" / "web.err.log"),
+    }
+    return plistlib.dumps(plist_obj)
+
+
+def render_privacy_rule(plan: InstallPlan) -> str:
+    template_path = plan.engine_root / "templates" / "memory_privacy.md.example"
+    raw = template_path.read_text(encoding="utf-8")
+    return raw.replace("__VAULT_DIR__", str(plan.vault_dir))
+
+
+def detect_python_version(python_bin: str) -> tuple[int, int, int] | None:
+    try:
+        if Path(python_bin).resolve() == Path(sys.executable).resolve():
+            return (sys.version_info.major, sys.version_info.minor, sys.version_info.micro)
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(
+            [python_bin, "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=True,
+        ).stdout.strip()
+        parts = tuple(int(p) for p in out.split(".")[:3])
+        return (parts[0], parts[1], parts[2]) if len(parts) == 3 else None
+    except Exception:
+        return None
+
+
+def run_preflight(ui: UI, plan: InstallPlan) -> dict[str, Any]:
+    ui.section(1, 6, "Preflight & Environment")
+
+    py_tuple = detect_python_version(plan.python_bin) or (
+        sys.version_info.major,
+        sys.version_info.minor,
+        sys.version_info.micro,
+    )
+    py_ver = ".".join(str(x) for x in py_tuple)
+    if py_tuple >= (3, 12, 0):
+        ui.ok(f"Python {py_ver}", _abbrev_home(plan.python_bin))
+    else:
+        ui.warn(f"Python {py_ver} detected (3.12+ recommended)", _abbrev_home(plan.python_bin))
+
+    git_bin = shutil.which("git")
+    if git_bin:
+        ui.ok("Git available", git_bin)
+    else:
+        ui.err("Git not found in PATH", "install Git before continuing")
+        raise SystemExit(1)
+
+    ollama_bin = shutil.which("ollama")
+    ollama_running = False
+    ollama_models: list[str] = []
+    if ollama_bin:
+        ollama_running, ollama_models = check_ollama_models()
+        if ollama_running:
+            has_embed = ollama_has_model(ollama_models, plan.ollama_embed_model)
+            detail = f"{plan.ollama_embed_model} ready" if has_embed else f"running ({len(ollama_models)} model(s))"
+            ui.ok("Ollama running", detail)
+        else:
+            ui.warn("Ollama installed but daemon not reachable", "start Ollama app or `ollama serve`")
+    else:
+        ui.warn("Ollama not found in PATH", "install from https://ollama.com or use --backend gemini")
+
+    if plan.gemini_dir.exists():
+        ui.ok("Antigravity config dir", _abbrev_home(plan.gemini_dir))
+    else:
+        ui.skip("Antigravity config dir", f"will create {_abbrev_home(plan.gemini_dir)}")
+
+    agentapi_bin = shutil.which("agentapi") or str(Path.home() / ".gemini" / "antigravity" / "bin" / "agentapi")
+    if Path(agentapi_bin).exists():
+        ui.ok("Antigravity CLI (agentapi)", _abbrev_home(agentapi_bin))
+    else:
+        ui.skip("agentapi not found", "sidecar markdown watcher still works; transcript sweep needs agentapi")
+
+    return {
+        "git_bin": git_bin,
+        "ollama_bin": ollama_bin,
+        "ollama_running": ollama_running,
+        "ollama_models": ollama_models,
+    }
+
+
+def detect_existing_install(plan: InstallPlan) -> dict[str, Any]:
+    expected_mcp = str(plan.engine_root / "scripts" / "memory_mcp.py")
+    expected_sidecar = str(plan.engine_root / "scripts" / "memory-consolidator.py")
+    expected_web = str(plan.engine_root / "scripts" / "memory_web.py")
+
+    mcp_installed = False
+    mcp_stale = False
+    if plan.mcp_config_path.exists():
+        try:
+            data = json.loads(plan.mcp_config_path.read_text(encoding="utf-8"))
+            entry = (data.get("mcpServers") or {}).get("personal-memory")
+            if isinstance(entry, dict):
+                mcp_installed = True
+                args = entry.get("args") or []
+                mcp_stale = expected_mcp not in args
+        except (json.JSONDecodeError, OSError):
+            mcp_installed = False
+
+    sidecar_installed = False
+    sidecar_stale = False
+    if plan.sidecar_config_path.exists():
+        try:
+            sc = json.loads(plan.sidecar_config_path.read_text(encoding="utf-8"))
+            if isinstance(sc, dict):
+                sidecar_installed = True
+                args = sc.get("args") or []
+                sidecar_stale = expected_sidecar not in args
+        except (json.JSONDecodeError, OSError):
+            sidecar_installed = False
+
+    ssh_origin = ""
+    if (plan.vault_dir / ".git").is_dir():
+        res = subprocess.run(
+            ["git", "-C", str(plan.vault_dir), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            ssh_origin = res.stdout.strip()
+
+    web_mode = "none"
+    web_stale = False
+    if plan.web_sidecar_config_path.exists():
+        web_mode = "sidecar"
+        try:
+            wsc = json.loads(plan.web_sidecar_config_path.read_text(encoding="utf-8"))
+            args = wsc.get("args") or []
+            web_stale = expected_web not in args
+        except (json.JSONDecodeError, OSError):
+            web_stale = True
+    elif plan.web_launchd_plist_path.exists():
+        web_mode = "launchd"
+        try:
+            pl = plistlib.loads(plan.web_launchd_plist_path.read_bytes())
+            args = pl.get("ProgramArguments") or []
+            web_stale = expected_web not in args
+        except Exception:
+            web_stale = True
+
+    vault_exists = (plan.vault_dir / memory_config.VAULT_MARKER).exists()
+    state_exists = (plan.state_dir / "vectors.db").exists() or plan.state_dir.exists()
+    config_exists = plan.config_file.exists()
+    rule_exists = plan.privacy_rule_path.exists()
+
+    return {
+        "any_installed": any((vault_exists, config_exists, mcp_installed, sidecar_installed, rule_exists)),
+        "vault": vault_exists,
+        "state": state_exists,
+        "vectors_db": (plan.state_dir / "vectors.db").exists(),
+        "config": config_exists,
+        "mcp": mcp_installed,
+        "mcp_stale": mcp_stale,
+        "rule": rule_exists,
+        "sidecar": sidecar_installed,
+        "sidecar_stale": sidecar_stale,
+        "web_mode": web_mode,
+        "web_stale": web_stale,
+        "ssh_origin": ssh_origin,
+    }
+
+
+def print_current_config(ui: UI, plan: InstallPlan, existing: dict[str, Any]) -> None:
+    def item_badge(present: bool, detail: str, *, stale: bool = False) -> str:
+        if present and stale:
+            return f"{ui.yellow('stale  ')}  {ui.dim(detail)}"
+        if present:
+            return f"{ui.green('current')}  {ui.dim(detail)}"
+        return f"{ui.dim('not set')}  {ui.dim(detail)}"
+
+    embed_detail = f"{plan.embed_backend} ({plan.ollama_embed_model if plan.embed_backend == 'ollama' else 'API'})"
+    if plan.ollama_chat_model:
+        embed_detail += f", chat: {plan.ollama_chat_model}"
+
+    rows = [
+        ("Config file", item_badge(existing["config"], _abbrev_home(plan.config_file))),
+        ("Private vault", item_badge(existing["vault"], _abbrev_home(plan.vault_dir))),
+        ("Runtime state", item_badge(existing["state"], _abbrev_home(plan.state_dir))),
+        ("Embeddings", f"{ui.green('current') if existing['config'] else ui.dim('default')}  {embed_detail}"),
+        ("MCP server", item_badge(existing["mcp"], _abbrev_home(plan.mcp_config_path), stale=existing["mcp_stale"])),
+        ("Privacy rule", item_badge(existing["rule"], _abbrev_home(plan.privacy_rule_path))),
+        ("Sidecar daemon", item_badge(existing["sidecar"], _abbrev_home(plan.sidecar_config_path), stale=existing["sidecar_stale"])),
+        (
+            "Web console",
+            item_badge(
+                existing["web_mode"] != "none",
+                f"{existing['web_mode']} · 127.0.0.1:{plan.web_port}" if existing["web_mode"] != "none" else "on-demand CLI",
+                stale=existing["web_stale"],
+            ),
+        ),
+        ("SSH sync", item_badge(bool(existing["ssh_origin"]), existing["ssh_origin"] or "not configured")),
+    ]
+    ui.panel("Current Configuration", rows, border="cyan")
+
+
+def configure_interactive(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> InstallPlan:
+    ui.section(2, 6, "Configuration")
+    existing = detect_existing_install(plan)
+    if existing["any_installed"]:
+        print_current_config(ui, plan, existing)
+        ui.write()
+        if not ui.prompt_bool(
+            "Customize paths, models, or components?",
+            default=False,
+            hint="No keeps current config and updates/repairs integrations",
+        ):
+            memory_config.assert_safe_paths(plan.vault_dir, plan.state_dir, engine_root=plan.engine_root)
+            if plan.embed_backend == "ollama" and env_info.get("ollama_bin"):
+                has_it = ollama_has_model(env_info.get("ollama_models", []), plan.ollama_embed_model)
+                plan.install_ollama_model = plan.install_ollama_model and (not has_it)
+            else:
+                plan.install_ollama_model = False
+            return plan
+        ui.write()
+        ui.info("Press Enter on any prompt to keep the current value.")
+        ui.write()
+    else:
+        ui.info("Press Enter to accept defaults. Vault & state always stay outside this repo.")
+        ui.write()
+
+    vault_raw = ui.prompt_text(
+        "Private vault path",
+        _abbrev_home(plan.vault_dir),
+        tag="current" if existing["vault"] else "",
+    )
+    state_raw = ui.prompt_text(
+        "Runtime state path",
+        _abbrev_home(plan.state_dir),
+        tag="current" if existing["state"] else "",
+    )
+    cfg_raw = ui.prompt_text(
+        "Config file path",
+        _abbrev_home(plan.config_file),
+        tag="current" if existing["config"] else "",
+    )
+
+    plan.vault_dir = Path(os.path.expandvars(vault_raw)).expanduser()
+    plan.state_dir = Path(os.path.expandvars(state_raw)).expanduser()
+    plan.config_file = Path(os.path.expandvars(cfg_raw)).expanduser()
+
+    memory_config.assert_safe_paths(plan.vault_dir, plan.state_dir, engine_root=plan.engine_root)
+
+    if plan.config_file.exists():
+        plan.overwrite_config = ui.prompt_bool(
+            f"Update existing {_abbrev_home(plan.config_file)}?",
+            default=False,
+            hint="No keeps current config untouched",
+        )
+
+    plan.embed_backend = ui.prompt_choice(
+        "Embedding backend",
+        [
+            ("ollama", "100% local via Ollama nomic-embed-text (zero API keys)"),
+            ("gemini", "Cloud embeddings via Gemini API key"),
+        ],
+        default_idx=0 if plan.embed_backend == "ollama" else 1,
+        default_label="current" if existing["config"] else "default",
+    )
+
+    if plan.embed_backend == "ollama":
+        plan.ollama_embed_model = ui.prompt_text(
+            "Ollama embedding model",
+            plan.ollama_embed_model,
+            tag="current" if existing["config"] else "",
+        )
+        if env_info.get("ollama_bin"):
+            has_it = ollama_has_model(env_info.get("ollama_models", []), plan.ollama_embed_model)
+            plan.install_ollama_model = not has_it and ui.prompt_bool(
+                f"Pull Ollama model '{plan.ollama_embed_model}' now?",
+                default=bool(env_info.get("ollama_running")),
+            )
+        else:
+            plan.install_ollama_model = False
+        chat_model = ui.prompt_text(
+            "Optional Ollama chat model for condensation (blank to skip)",
+            plan.ollama_chat_model,
+            tag="current" if plan.ollama_chat_model else "",
+        )
+        plan.ollama_chat_model = chat_model
+    else:
+        plan.install_ollama_model = False
+        plan.gemini_api_key = ui.prompt_text("GEMINI_API_KEY (stored chmod 600 in config.env)", secret=True)
+
+    ui.write()
+    plan.run_backfill = ui.prompt_bool(
+        "Refresh Tier-3 vector store (backfill + watermark)"
+        if existing["vectors_db"]
+        else "Build initial Tier-3 vector store (backfill + watermark)",
+        default=bool(plan.embed_backend == "gemini" or env_info.get("ollama_running")),
+    )
+    plan.install_mcp = ui.prompt_bool(
+        "Update personal-memory MCP server" if existing["mcp"] else "Register personal-memory MCP server",
+        default=True,
+        hint=(f"current · {_abbrev_home(plan.mcp_config_path)}" if existing["mcp"] else _abbrev_home(plan.mcp_config_path)),
+    )
+    plan.install_privacy_rule = ui.prompt_bool(
+        "Update global public-repo privacy rule" if existing["rule"] else "Install global public-repo privacy rule",
+        default=True,
+        hint=(f"current · {_abbrev_home(plan.privacy_rule_path)}" if existing["rule"] else _abbrev_home(plan.privacy_rule_path)),
+    )
+    plan.install_sidecar = ui.prompt_bool(
+        "Update Antigravity consolidator sidecar" if existing["sidecar"] else "Install Antigravity consolidator sidecar",
+        default=True,
+        hint=(f"current · {_abbrev_home(plan.sidecar_config_path)}" if existing["sidecar"] else _abbrev_home(plan.sidecar_config_path)),
+    )
+
+    web_choices = [
+        ("none", "On-demand only (run scripts/memory_web.py --open when needed)"),
+        ("sidecar", "Always-on via Antigravity sidecar (cross-platform, 127.0.0.1 only)"),
+        ("launchd", "Always-on via macOS launchd LaunchAgent (survives reboots, 127.0.0.1 only)"),
+    ]
+    cur_web = existing["web_mode"] if existing["web_mode"] != "none" else plan.web_console_mode
+    web_default_idx = {"none": 0, "sidecar": 1, "launchd": 2}.get(cur_web, 0)
+    plan.web_console_mode = ui.prompt_choice(
+        "Localhost web console (btop TUI, 127.0.0.1)",
+        web_choices,
+        default_idx=web_default_idx,
+        default_label="current" if existing["web_mode"] != "none" else "default",
+    )
+    if plan.web_console_mode != "none":
+        port_raw = ui.prompt_text("Web console loopback port (127.0.0.1)", str(plan.web_port))
+        try:
+            parsed_port = int(port_raw)
+            if 1024 <= parsed_port <= 65535:
+                plan.web_port = parsed_port
+        except ValueError:
+            pass
+
+    ssh_hint = f"current · {existing['ssh_origin']}" if existing["ssh_origin"] else "optional secondary always-on Mac"
+    setup_ssh = ui.prompt_bool(
+        "Update private Mac-to-Mac Git-over-SSH sync?" if existing["ssh_origin"] else "Configure private Mac-to-Mac Git-over-SSH sync now?",
+        default=False,
+        hint=ssh_hint,
+    )
+    if setup_ssh:
+        plan.ssh_target = ui.prompt_text("Secondary Mac SSH target (e.g. user@mac-mini.local)")
+
+    return plan
+
+
+def print_plan_summary(ui: UI, plan: InstallPlan) -> None:
+    existing = detect_existing_install(plan)
+
+    def path_status(path: Path, is_existing: bool) -> str:
+        tag = ui.green("current") if is_existing else ui.cyan("new    ")
+        return f"{tag}  {ui.dim(_abbrev_home(path))}"
+
+    def badge(enabled: bool, path: str = "", *, is_existing: bool = False) -> str:
+        if enabled:
+            action = ui.cyan("update") if is_existing else ui.green("install")
+            return f"{action}  {ui.dim(path)}" if path else action
+        return ui.dim("skip")
+
+    rows = [
+        ("Engine repo", ui.cyan(_abbrev_home(plan.engine_root))),
+        ("Python", _abbrev_home(plan.python_bin)),
+        ("Config file", path_status(plan.config_file, existing["config"])),
+        ("Private vault", path_status(plan.vault_dir, existing["vault"])),
+        ("Runtime state", path_status(plan.state_dir, existing["state"])),
+        ("Embeddings", f"{plan.embed_backend} ({plan.ollama_embed_model if plan.embed_backend == 'ollama' else 'API'})"),
+        ("", ""),
+        ("Vector backfill", badge(plan.run_backfill, is_existing=existing["vectors_db"])),
+        ("MCP server", badge(plan.install_mcp, _abbrev_home(plan.mcp_config_path), is_existing=existing["mcp"])),
+        ("Privacy rule", badge(plan.install_privacy_rule, _abbrev_home(plan.privacy_rule_path), is_existing=existing["rule"])),
+        ("Sidecar daemon", badge(plan.install_sidecar, _abbrev_home(plan.sidecar_config_path), is_existing=existing["sidecar"])),
+        (
+            "Web console",
+            badge(
+                plan.web_console_mode != "none",
+                f"{plan.web_console_mode} · http://127.0.0.1:{plan.web_port}/" if plan.web_console_mode != "none" else "",
+                is_existing=existing["web_mode"] == plan.web_console_mode and plan.web_console_mode != "none",
+            ),
+        ),
+        ("SSH sync", badge(bool(plan.ssh_target), plan.ssh_target)),
+    ]
+    ui.panel("Installation Plan", rows, border="accent")
+
+
+def _run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def execute_install(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> dict[str, str]:
+    # Always enforce vault-boundary guardrail before touching disk
+    memory_config.assert_safe_paths(plan.vault_dir, plan.state_dir, engine_root=plan.engine_root)
+    results: dict[str, str] = {}
+
+    # Step 3: XDG directories & config.env
+    ui.section(3, 6, "Private XDG Directories & Config")
+    if plan.dry_run:
+        ui.skip("Would create private dirs (chmod 700)", f"{_abbrev_home(plan.vault_dir)}, {_abbrev_home(plan.state_dir)}")
+        ui.skip("Would write config.env (chmod 600)", _abbrev_home(plan.config_file))
+        results["config"] = "dry-run"
+    else:
+        for d in (plan.config_file.parent, plan.vault_dir / "memory" / "briefs", plan.state_dir / "logs"):
+            d.mkdir(parents=True, exist_ok=True)
+        for d in (plan.config_file.parent, plan.vault_dir, plan.state_dir):
+            os.chmod(d, 0o700)
+        ui.ok("Private directories ready (chmod 700)", _abbrev_home(plan.vault_dir))
+
+        if not plan.config_file.exists() or plan.overwrite_config:
+            _atomic_write_text(plan.config_file, _render_config_env(plan), mode=0o600)
+            ui.ok("Wrote config.env (chmod 600)", _abbrev_home(plan.config_file))
+            results["config"] = "written"
+        else:
+            os.chmod(plan.config_file, 0o600)
+            ui.skip("Kept existing config.env", _abbrev_home(plan.config_file))
+            results["config"] = "kept"
+
+    # Step 4: Vault templates, Git repo & GitHub-push blocker hook
+    ui.section(4, 6, "Private Vault & Git Guardrails")
+    template_pairs = [
+        (TEMPLATES_DIR / "AGENTS.md.example", plan.vault_dir / "AGENTS.md"),
+        (TEMPLATES_DIR / "vault" / ".gitattributes", plan.vault_dir / ".gitattributes"),
+        (TEMPLATES_DIR / "vault" / ".gitignore", plan.vault_dir / ".gitignore"),
+        (TEMPLATES_DIR / "vault" / "memory" / "log.md", plan.vault_dir / "memory" / "log.md"),
+        (TEMPLATES_DIR / "vault" / "memory" / "projects.md", plan.vault_dir / "memory" / "projects.md"),
+        (TEMPLATES_DIR / "vault" / "memory" / "interests.md", plan.vault_dir / "memory" / "interests.md"),
+        (TEMPLATES_DIR / "vault" / "memory" / "open-loops.md", plan.vault_dir / "memory" / "open-loops.md"),
+        (TEMPLATES_DIR / "vault" / "memory" / "briefs" / ".gitkeep", plan.vault_dir / "memory" / "briefs" / ".gitkeep"),
+    ]
+    if plan.dry_run:
+        missing = sum(1 for _, dst in template_pairs if not dst.exists())
+        ui.skip(f"Would seed {missing} missing vault template(s)", _abbrev_home(plan.vault_dir))
+        ui.skip("Would initialize private Git repo + pre-push guard hook")
+        results["vault"] = "dry-run"
+    else:
+        (plan.vault_dir / memory_config.VAULT_MARKER).touch(exist_ok=True)
+        copied = 0
+        for src, dst in template_pairs:
+            if not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                copied += 1
+        if copied:
+            ui.ok(f"Seeded {copied} starter vault file(s)", _abbrev_home(plan.vault_dir))
+        else:
+            ui.skip("All vault starter files already exist", _abbrev_home(plan.vault_dir))
+
+        if not (plan.vault_dir / ".git").is_dir():
+            _run_cmd(["git", "-C", str(plan.vault_dir), "init", "-b", "main"])
+            ui.ok("Initialized private Git repository", "branch main")
+        else:
+            ui.skip("Private Git repository already initialized")
+
+        hook_dst = plan.vault_dir / ".git" / "hooks" / "pre-push"
+        hook_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(TEMPLATES_DIR / "pre-push-vault-guard.sh", hook_dst)
+        os.chmod(hook_dst, 0o755)
+        ui.ok("Installed GitHub/GitLab/Bitbucket pre-push guard hook")
+
+        has_head = subprocess.run(
+            ["git", "-C", str(plan.vault_dir), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+        ).returncode == 0
+        if not has_head:
+            _run_cmd(
+                [
+                    "git",
+                    "-C",
+                    str(plan.vault_dir),
+                    "add",
+                    ".memory-vault",
+                    ".gitattributes",
+                    ".gitignore",
+                    "AGENTS.md",
+                    "memory",
+                ]
+            )
+            commit_env = dict(os.environ)
+            # Ensure initial commit succeeds even on fresh machines without global git user.name/email
+            if subprocess.run(["git", "config", "user.name"], capture_output=True).returncode != 0:
+                commit_env.setdefault("GIT_AUTHOR_NAME", "personal-memory")
+                commit_env.setdefault("GIT_COMMITTER_NAME", "personal-memory")
+            if subprocess.run(["git", "config", "user.email"], capture_output=True).returncode != 0:
+                commit_env.setdefault("GIT_AUTHOR_EMAIL", "local@personal-memory")
+                commit_env.setdefault("GIT_COMMITTER_EMAIL", "local@personal-memory")
+            _run_cmd(
+                ["git", "-C", str(plan.vault_dir), "commit", "-m", "Initialize private memory vault"],
+                env=commit_env,
+            )
+            ui.ok("Created initial vault commit")
+
+        # Make engine scripts executable
+        for script_path in list(SCRIPTS_DIR.glob("*.py")) + list(SCRIPTS_DIR.glob("*.sh")):
+            mode = script_path.stat().st_mode
+            os.chmod(script_path, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        results["vault"] = "ready"
+
+    # Step 5: Ollama model & Tier-3 vector backfill
+    ui.section(5, 6, "Embeddings & Tier-3 Vector Store")
+    if plan.embed_backend == "ollama" and plan.install_ollama_model:
+        if plan.dry_run:
+            ui.skip(f"Would pull Ollama model '{plan.ollama_embed_model}'")
+        elif not env_info.get("ollama_bin"):
+            ui.warn("Skipped Ollama pull (ollama not installed)")
+        elif ollama_has_model(env_info.get("ollama_models", []), plan.ollama_embed_model):
+            ui.skip(f"Ollama model '{plan.ollama_embed_model}' already present")
+        else:
+            with ui.spinner(f"Pulling Ollama model '{plan.ollama_embed_model}'"):
+                _run_cmd(["ollama", "pull", plan.ollama_embed_model])
+    else:
+        ui.skip("Ollama model pull", "skipped or not needed")
+
+    if plan.run_backfill:
+        if plan.dry_run:
+            ui.skip("Would run Tier-3 backfill & initialize consolidator watermark")
+            results["backfill"] = "dry-run"
+        else:
+            sub_env = dict(os.environ)
+            sub_env["MEMORY_CONFIG_FILE"] = str(plan.config_file)
+            try:
+                with ui.spinner("Building Tier-3 hybrid vector + FTS5 index (backfill)"):
+                    _run_cmd([plan.python_bin, str(SCRIPTS_DIR / "memory_store.py"), "backfill"], env=sub_env)
+                with ui.spinner("Initializing consolidator watermark"):
+                    _run_cmd(
+                        [plan.python_bin, str(SCRIPTS_DIR / "memory-consolidator.py"), "--init-watermark"],
+                        env=sub_env,
+                    )
+                results["backfill"] = "ok"
+            except subprocess.CalledProcessError as exc:
+                err_tail = (exc.stderr or exc.stdout or "").strip().splitlines()
+                ui.warn("Backfill could not complete right now", err_tail[-1] if err_tail else str(exc))
+                ui.info("You can run it later once Ollama is running: python3 scripts/memory_store.py backfill")
+                results["backfill"] = "deferred"
+    else:
+        ui.skip("Tier-3 backfill & watermark init", "skipped")
+        results["backfill"] = "skipped"
+
+    # Step 6: Antigravity integrations (MCP, Privacy Rule, Sidecar, optional SSH)
+    ui.section(6, 6, "Antigravity Integrations (MCP · Privacy Rule · Sidecar)")
+
+    # 6a. MCP Server
+    if plan.install_mcp:
+        mcp_path = plan.mcp_config_path
+        if plan.dry_run:
+            ui.skip("Would register MCP server 'personal-memory'", _abbrev_home(mcp_path))
+            results["mcp"] = "dry-run"
+        else:
+            cfg: dict[str, Any] = {}
+            if mcp_path.exists() and mcp_path.read_text(encoding="utf-8").strip():
+                try:
+                    cfg = json.loads(mcp_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    backup = mcp_path.with_suffix(".json.bak")
+                    shutil.copy2(mcp_path, backup)
+                    ui.warn("Existing mcp_config.json had invalid JSON; backed up", _abbrev_home(backup))
+                    cfg = {}
+            servers = cfg.setdefault("mcpServers", {})
+            if not isinstance(servers, dict):
+                servers = {}
+                cfg["mcpServers"] = servers
+            servers["personal-memory"] = build_mcp_entry(plan)
+            _atomic_write_text(mcp_path, json.dumps(cfg, indent=2) + "\n")
+            ui.ok("Registered MCP server 'personal-memory'", _abbrev_home(mcp_path))
+            results["mcp"] = "installed"
+    else:
+        ui.skip("MCP server registration", "skipped")
+        results["mcp"] = "skipped"
+
+    # 6b. Privacy Rule
+    if plan.install_privacy_rule:
+        rule_path = plan.privacy_rule_path
+        if plan.dry_run:
+            ui.skip("Would install global public-repo privacy rule", _abbrev_home(rule_path))
+            results["rule"] = "dry-run"
+        else:
+            _atomic_write_text(rule_path, render_privacy_rule(plan))
+            ui.ok("Installed global privacy guardrail rule", _abbrev_home(rule_path))
+            results["rule"] = "installed"
+    else:
+        ui.skip("Global privacy rule", "skipped")
+        results["rule"] = "skipped"
+
+    # 6c. Consolidator Sidecar
+    if plan.install_sidecar:
+        sidecar_path = plan.sidecar_config_path
+        if plan.dry_run:
+            ui.skip("Would install Antigravity consolidator sidecar", _abbrev_home(sidecar_path))
+            results["sidecar"] = "dry-run"
+        else:
+            sidecar_obj = build_sidecar_config(plan)
+            _atomic_write_text(sidecar_path, json.dumps(sidecar_obj, indent=2) + "\n")
+            ui.ok("Installed Antigravity consolidator sidecar", _abbrev_home(sidecar_path))
+            results["sidecar"] = "installed"
+    else:
+        ui.skip("Antigravity consolidator sidecar", "skipped")
+        results["sidecar"] = "skipped"
+
+    # 6d. Optional Localhost Web Console (Sidecar or macOS launchd)
+    if plan.web_console_mode == "sidecar":
+        wsc_path = plan.web_sidecar_config_path
+        if plan.dry_run:
+            ui.skip(f"Would install web console sidecar (127.0.0.1:{plan.web_port})", _abbrev_home(wsc_path))
+            results["web"] = "dry-run"
+        else:
+            _atomic_write_text(wsc_path, json.dumps(build_web_sidecar_config(plan), indent=2) + "\n")
+            ui.ok(f"Installed web console sidecar (http://127.0.0.1:{plan.web_port}/)", _abbrev_home(wsc_path))
+            results["web"] = f"sidecar:{plan.web_port}"
+    elif plan.web_console_mode == "launchd":
+        plist_path = plan.web_launchd_plist_path
+        if plan.dry_run:
+            ui.skip(f"Would install web console launchd agent (127.0.0.1:{plan.web_port})", _abbrev_home(plist_path))
+            results["web"] = "dry-run"
+        else:
+            plist_path.parent.mkdir(parents=True, exist_ok=True)
+            plist_bytes = build_web_launchd_plist(plan)
+            tmp = plist_path.with_name(plist_path.name + ".tmp")
+            tmp.write_bytes(plist_bytes)
+            tmp.replace(plist_path)
+            is_real_launch_dir = (
+                sys.platform == "darwin"
+                and plist_path.parent.resolve() == (Path.home() / "Library" / "LaunchAgents").resolve()
+                and shutil.which("launchctl") is not None
+            )
+            if is_real_launch_dir:
+                uid = os.getuid()
+                subprocess.run(["launchctl", "bootout", f"gui/{uid}/{plan.web_launchd_label}"], capture_output=True)
+                subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], capture_output=True)
+            ui.ok(f"Installed web console launchd agent (http://127.0.0.1:{plan.web_port}/)", _abbrev_home(plist_path))
+            results["web"] = f"launchd:{plan.web_port}"
+    else:
+        ui.skip("Always-on web console", "on-demand via scripts/memory_web.py")
+        results["web"] = "on-demand"
+
+    # 6e. Optional Mac-to-Mac SSH sync
+    if plan.ssh_target:
+        if plan.dry_run:
+            ui.skip("Would configure Git-over-SSH sync", plan.ssh_target)
+            results["ssh"] = "dry-run"
+        else:
+            sub_env = dict(os.environ)
+            sub_env["MEMORY_CONFIG_FILE"] = str(plan.config_file)
+            with ui.spinner(f"Configuring private Git-over-SSH sync to {plan.ssh_target}"):
+                _run_cmd(["bash", str(SCRIPTS_DIR / "setup-ssh-origin.sh"), plan.ssh_target], env=sub_env)
+            results["ssh"] = "configured"
+    else:
+        results["ssh"] = "skipped"
+
+    return results
+
+
+def run_doctor(ui: UI, plan: InstallPlan) -> int:
+    ui.banner("DOCTOR")
+    issues = 0
+    rows: list[tuple[str, str]] = []
+
+    def check(label: str, ok: bool, detail: str, *, warn_only: bool = False) -> None:
+        nonlocal issues
+        if ok:
+            rows.append((label, f"{ui.green('✓')}  {detail}"))
+        elif warn_only:
+            rows.append((label, f"{ui.yellow('▲')}  {detail}"))
+        else:
+            issues += 1
+            rows.append((label, f"{ui.red('✗')}  {detail}"))
+
+    # Config
+    if plan.config_file.exists():
+        mode = stat.S_IMODE(plan.config_file.stat().st_mode)
+        check("Config file", mode == 0o600, f"{_abbrev_home(plan.config_file)} (mode {oct(mode)})", warn_only=mode != 0o600)
+    else:
+        check("Config file", False, f"missing ({_abbrev_home(plan.config_file)})")
+
+    # Vault
+    marker = plan.vault_dir / memory_config.VAULT_MARKER
+    hook = plan.vault_dir / ".git" / "hooks" / "pre-push"
+    check("Private vault", marker.exists(), _abbrev_home(plan.vault_dir))
+    check("Pre-push guard", hook.exists() and os.access(hook, os.X_OK), "blocks GitHub/GitLab/Bitbucket pushes")
+
+    # State & DB
+    db_path = plan.state_dir / "vectors.db"
+    wm_path = plan.state_dir / "watermark.json"
+    check("Vector store", db_path.exists(), _abbrev_home(db_path))
+    check("Watermark", wm_path.exists(), _abbrev_home(wm_path), warn_only=True)
+
+    # Ollama
+    running, models = check_ollama_models()
+    has_embed = ollama_has_model(models, plan.ollama_embed_model)
+    check(
+        "Ollama daemon",
+        running and has_embed,
+        f"running, {plan.ollama_embed_model} ready" if (running and has_embed) else ("running, model missing" if running else "not reachable"),
+        warn_only=plan.embed_backend != "ollama",
+    )
+
+    # MCP
+    mcp_ok = False
+    mcp_detail = f"missing ({_abbrev_home(plan.mcp_config_path)})"
+    if plan.mcp_config_path.exists():
+        try:
+            data = json.loads(plan.mcp_config_path.read_text(encoding="utf-8"))
+            entry = (data.get("mcpServers") or {}).get("personal-memory")
+            if isinstance(entry, dict):
+                args = entry.get("args") or []
+                script_exists = any(Path(a).exists() for a in args if isinstance(a, str) and a.endswith("memory_mcp.py"))
+                mcp_ok = script_exists
+                mcp_detail = "registered" if script_exists else "registered, but script path missing"
+            else:
+                mcp_detail = "personal-memory entry missing"
+        except json.JSONDecodeError:
+            mcp_detail = "invalid JSON"
+    check("MCP server", mcp_ok, mcp_detail)
+
+    # Privacy Rule
+    check("Privacy rule", plan.privacy_rule_path.exists(), _abbrev_home(plan.privacy_rule_path))
+
+    # Sidecar
+    sc_ok = False
+    sc_detail = f"missing ({_abbrev_home(plan.sidecar_config_path)})"
+    if plan.sidecar_config_path.exists():
+        try:
+            sc = json.loads(plan.sidecar_config_path.read_text(encoding="utf-8"))
+            args = sc.get("args") or []
+            script_exists = any(Path(a).exists() for a in args if isinstance(a, str) and a.endswith("memory-consolidator.py"))
+            cmd_exists = Path(str(sc.get("command", ""))).exists() or bool(shutil.which(str(sc.get("command", ""))))
+            sc_ok = script_exists and cmd_exists
+            sc_detail = "configured & runnable" if sc_ok else "configured, but command or script path missing"
+        except json.JSONDecodeError:
+            sc_detail = "invalid JSON"
+    check("Sidecar daemon", sc_ok, sc_detail)
+
+    # Optional Web Console
+    if plan.web_sidecar_config_path.exists():
+        try:
+            wsc = json.loads(plan.web_sidecar_config_path.read_text(encoding="utf-8"))
+            wargs = wsc.get("args") or []
+            w_ok = any(Path(a).exists() for a in wargs if isinstance(a, str) and a.endswith("memory_web.py"))
+            check("Web console", w_ok, "sidecar configured & runnable" if w_ok else "sidecar script path missing")
+        except json.JSONDecodeError:
+            check("Web console", False, "sidecar invalid JSON")
+    elif plan.web_launchd_plist_path.exists():
+        try:
+            pl = plistlib.loads(plan.web_launchd_plist_path.read_bytes())
+            wargs = pl.get("ProgramArguments") or []
+            w_ok = any(Path(a).exists() for a in wargs if isinstance(a, str) and a.endswith("memory_web.py"))
+            check("Web console", w_ok, "launchd agent configured & runnable" if w_ok else "launchd script path missing")
+        except Exception:
+            check("Web console", False, "launchd plist unreadable")
+    else:
+        check("Web console", True, "on-demand (python3 scripts/memory_web.py --open)")
+
+    ui.panel("personal-memory Health Check", rows, border="green" if issues == 0 else "yellow")
+    ui.write()
+    if issues == 0:
+        ui.ok("Everything looks healthy!")
+    else:
+        ui.warn(f"Found {issues} issue(s). Re-run ./install.py to repair.")
+    return 0 if issues == 0 else 1
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="install.py",
+        description="Rich interactive installer for personal-memory (vault, MCP, privacy rule, sidecar).",
+    )
+    parser.add_argument("-y", "--yes", action="store_true", help="Non-interactive mode using defaults/flags")
+    parser.add_argument("--dry-run", action="store_true", help="Preview all actions without modifying disk")
+    parser.add_argument("--status", "--doctor", dest="doctor", action="store_true", help="Check installation health and exit")
+    parser.add_argument("--vault", help="Private vault directory (default: ~/.local/share/private-memory-vault)")
+    parser.add_argument("--state", help="Runtime state directory (default: ~/.local/state/private-memory-vault)")
+    parser.add_argument("--config", help="Config file path (default: ~/.config/personal-memory/config.env)")
+    parser.add_argument("--gemini-dir", help="Antigravity config directory (default: ~/.gemini/config)")
+    parser.add_argument("--python", dest="python_bin", help="Python interpreter path for MCP & sidecar")
+    parser.add_argument("--backend", choices=("ollama", "gemini"), default=None, help="Embedding backend")
+    parser.add_argument("--embed-model", default=None, help="Ollama embedding model")
+    parser.add_argument("--chat-model", default=None, help="Optional Ollama chat model for condensation")
+    parser.add_argument("--overwrite-config", action="store_true", help="Overwrite existing config.env")
+    parser.add_argument("--skip-ollama", action="store_true", help="Skip pulling Ollama model")
+    parser.add_argument("--skip-backfill", action="store_true", help="Skip Tier-3 vector backfill & watermark init")
+    parser.add_argument("--no-mcp", action="store_true", help="Skip MCP server registration")
+    parser.add_argument("--no-rule", action="store_true", help="Skip global privacy rule installation")
+    parser.add_argument("--no-sidecar", action="store_true", help="Skip Antigravity sidecar installation")
+    parser.add_argument(
+        "--web-console",
+        choices=("none", "sidecar", "launchd"),
+        default="none",
+        help="Optional always-on localhost web console (default: none / on-demand)",
+    )
+    parser.add_argument("--web-port", type=int, default=8787, help="Loopback port for web console (default: 8787)")
+    parser.add_argument("--launch-agents-dir", default=None, help="Override macOS LaunchAgents directory")
+    parser.add_argument("--ssh-target", default="", help="Optional secondary Mac SSH target (user@host)")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    ui = UI(color=False if args.no_color else None)
+
+    cfg, vault, state, gemini_dir = default_paths()
+    if args.config:
+        cfg = Path(os.path.expandvars(args.config)).expanduser()
+    if args.vault:
+        vault = Path(os.path.expandvars(args.vault)).expanduser()
+    if args.state:
+        state = Path(os.path.expandvars(args.state)).expanduser()
+    if args.gemini_dir:
+        gemini_dir = Path(os.path.expandvars(args.gemini_dir)).expanduser()
+
+    existing_cfg = memory_config.load_config_env(cfg)
+    embed_backend = args.backend or existing_cfg.get("MEMORY_EMBED_BACKEND") or "ollama"
+    embed_model = args.embed_model or existing_cfg.get("OLLAMA_EMBED_MODEL") or "nomic-embed-text"
+    chat_model = args.chat_model if args.chat_model is not None else existing_cfg.get("OLLAMA_CHAT_MODEL", "")
+
+    plan = InstallPlan(
+        engine_root=ENGINE_ROOT,
+        python_bin=args.python_bin or detect_python_bin(),
+        config_file=cfg,
+        vault_dir=vault,
+        state_dir=state,
+        gemini_dir=gemini_dir,
+        embed_backend=embed_backend,
+        ollama_embed_model=embed_model,
+        ollama_chat_model=chat_model,
+        overwrite_config=args.overwrite_config,
+        install_ollama_model=not args.skip_ollama,
+        run_backfill=not args.skip_backfill,
+        install_mcp=not args.no_mcp,
+        install_privacy_rule=not args.no_rule,
+        install_sidecar=not args.no_sidecar,
+        web_console_mode=args.web_console,
+        web_port=args.web_port,
+        launch_agents_dir=Path(os.path.expandvars(args.launch_agents_dir)).expanduser() if args.launch_agents_dir else None,
+        ssh_target=args.ssh_target,
+        dry_run=args.dry_run,
+    )
+
+    if args.doctor:
+        return run_doctor(ui, plan)
+
+    interactive = (not args.yes) and sys.stdin.isatty()
+    mode = "DRY RUN" if args.dry_run else ("INTERACTIVE" if interactive else "NON-INTERACTIVE")
+    ui.banner(mode)
+
+    try:
+        env_info = run_preflight(ui, plan)
+        if interactive:
+            plan = configure_interactive(ui, plan, env_info)
+        else:
+            memory_config.assert_safe_paths(plan.vault_dir, plan.state_dir, engine_root=plan.engine_root)
+
+        print_plan_summary(ui, plan)
+        if interactive:
+            ui.write()
+            if not ui.prompt_bool("Proceed with installation?", default=True):
+                ui.warn("Installation cancelled — no changes were made.")
+                return 0
+
+        results = execute_install(ui, plan, env_info)
+    except KeyboardInterrupt:
+        ui.write()
+        ui.warn("Installation interrupted by user.")
+        return 130
+    except RuntimeError as exc:
+        ui.err(str(exc))
+        return 1
+
+    # Final Summary Card
+    summary_rows = [
+        ("Vault", f"{ui.green(results.get('vault', ''))}  {ui.dim(_abbrev_home(plan.vault_dir))}"),
+        ("Config", f"{ui.green(results.get('config', ''))}  {ui.dim(_abbrev_home(plan.config_file))}"),
+        ("Vector DB", f"{ui.cyan(results.get('backfill', ''))}  {ui.dim(_abbrev_home(plan.state_dir / 'vectors.db'))}"),
+        ("MCP server", f"{ui.green(results.get('mcp', ''))}  {ui.dim(_abbrev_home(plan.mcp_config_path))}"),
+        ("Privacy rule", f"{ui.green(results.get('rule', ''))}  {ui.dim(_abbrev_home(plan.privacy_rule_path))}"),
+        ("Sidecar", f"{ui.green(results.get('sidecar', ''))}  {ui.dim(_abbrev_home(plan.sidecar_config_path))}"),
+        ("Web console", f"{ui.cyan(results.get('web', ''))}  {ui.dim(f'http://127.0.0.1:{plan.web_port}/' if plan.web_console_mode != 'none' else 'python3 scripts/memory_web.py --open')}"),
+    ]
+    ui.panel("Installation Complete" if not plan.dry_run else "Dry Run Complete", summary_rows, border="green")
+    ui.write()
+    if not plan.dry_run:
+        ui.info("Next steps:")
+        ui.info("  1. Restart Antigravity (or reload MCP/Sidecars) to activate personal-memory & the sidecar.")
+        if plan.web_console_mode != "none":
+            ui.info(f"  2. Open http://127.0.0.1:{plan.web_port}/ for the localhost btop TUI web console.")
+        else:
+            ui.info("  2. Launch the localhost web console anytime: python3 scripts/memory_web.py --open")
+        ui.info("  3. Run ./install.py --doctor anytime to verify health & permissions.")
+    ui.write()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

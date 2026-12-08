@@ -40,17 +40,44 @@ Zero pip/npm dependencies (pure Python 3.12 stdlib + local Ollama `nomic-embed-t
 - Python 3.12+
 - [Ollama](https://ollama.com/) running locally (`ollama pull nomic-embed-text`)
 
-### 2. Clone & Initialize Your Private Vault
+### 2. Clone & Run the Interactive Installer
 ```bash
 git clone https://github.com/wblakecaldwell/personal-memory.git ~/Projects/personal-memory
 cd ~/Projects/personal-memory
-./scripts/init-vault.sh
+./install.py
 ```
 
-`init-vault.sh` creates `~/.config/personal-memory/config.env`, seeds `~/.local/share/private-memory-vault/` with starter Markdown templates and the GitHub-blocking `pre-push` hook, creates `~/.local/state/private-memory-vault/`, runs the initial `backfill`, and prints the MCP config snippet to paste into your agent's `mcp_config.json`.
+`./install.py` is a zero-dependency interactive CLI installer that handles the complete setup in one pass:
+- Creates `~/.config/personal-memory/config.env` (`chmod 600`), `~/.local/share/private-memory-vault/` (`chmod 700`), and `~/.local/state/private-memory-vault/` (`chmod 700`).
+- Seeds starter Markdown templates and installs the GitHub-blocking `pre-push` hook.
+- Pulls Ollama `nomic-embed-text`, builds the initial Tier-3 vector store (`backfill`), and initializes the consolidator watermark.
+- Registers the `personal-memory` MCP server in `~/.gemini/config/mcp_config.json` (merging cleanly with existing servers).
+- Installs the global public-repo privacy rule in `~/.gemini/config/rules/memory_privacy.md`.
+- Installs the Antigravity consolidator sidecar in `~/.gemini/config/sidecars/memory-consolidator/sidecar.json` (4h transcript sweep + 15s Markdown watcher).
+- Optionally configures private Mac-to-Mac Git-over-SSH sync.
 
-### 3. Enable the Consolidator Sidecar (Optional)
-Copy `templates/sidecar.json.example` (updating paths to your local Python and engine path) into `~/.gemini/config/sidecars/memory-consolidator/sidecar.json` to run the 4-hour transcript sweep + 15-second Markdown watcher automatically.
+Useful flags:
+```bash
+./install.py --dry-run   # Preview every change without touching disk
+./install.py --yes       # Non-interactive install with defaults
+./install.py --doctor    # Verify vault, permissions, Ollama, MCP, rule, and sidecar health
+```
+
+#### Installer Walkthrough
+
+**1. Interactive preflight, configuration, and plan preview (`./install.py`)**
+
+![Interactive installer setup](docs/screenshots/install-interactive.png)
+
+**2. Private vault creation, Tier-3 backfill, MCP/privacy rule/sidecar registration, and summary**
+
+![Installer execution and summary](docs/screenshots/install-complete.png)
+
+**3. Health check (`./install.py --doctor`)**
+
+![Installer doctor health check](docs/screenshots/install-doctor.png)
+
+*(Prefer a minimal vault-only setup without Antigravity integrations? You can still run `./scripts/init-vault.sh` directly.)*
 
 ## Optional: Private Mac-to-Mac Sync Over SSH (No Cloud / No GitHub)
 
