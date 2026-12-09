@@ -86,14 +86,15 @@ python3 scripts/memory_web.py --stop          # Stop any running web console ins
 
 ![Web Console overview and hybrid search](docs/screenshots/web-console.png)
 
-> See **[docs/web-console.md](docs/web-console.md)** for a full walkthrough of all 6 tabs (Console, Open Loops, Vector Space, Vault, Pipeline, Logs & SQL), keyboard shortcuts, and security guardrails.
+> See **[docs/web-console.md](docs/web-console.md)** for a full walkthrough of all 7 tabs (Console, Open Loops, Vector Space, Vault, Pipeline, Logs & SQL, Settings), keyboard shortcuts, and security guardrails, and **[docs/themes.md](docs/themes.md)** for the 9 themes and 4 workspace layouts gallery.
 
 ## Documentation & Architecture Specs
 
 - **[docs/transcript-ingestion.md](docs/transcript-ingestion.md)** — Multi-source transcript adapters (Antigravity, Claude Code, Codex), v2 Session Checkpoints, History Lookback, pluggable least-privilege runners, and CLI flags.
 - **[docs/open-loops.md](docs/open-loops.md)** — Open-Loop Closure Evaluator, Deterministic Probes & Baseline Snapshots, 9 MCP tools, `/review-open-loops` skill, and vault-scoped `SessionStart` hook.
 - **[docs/installer.md](docs/installer.md)** — Interactive installer walkthrough, re-run behavior, CLI flags, and `--doctor` health checks.
-- **[docs/web-console.md](docs/web-console.md)** — 6-tab localhost btop TUI dashboard, keyboard shortcuts, and CSRF/loopback guardrails.
+- **[docs/web-console.md](docs/web-console.md)** — 7-tab localhost btop TUI dashboard, keyboard shortcuts, and CSRF/loopback guardrails.
+- **[docs/themes.md](docs/themes.md)** — ASD-STE100 specification and visual gallery for all 9 themes, 4 workspace layouts, live preview, and sticky UI preferences.
 - **[GLOSSARY.md](GLOSSARY.md)** — Shared domain vocabulary across storage, transcript ingestion, and open-loop evaluation.
 - **Architecture Decision Records (`docs/adr/`):**
   - [0001 — Watermark v2 Schema](docs/adr/0001-watermark-v2-schema.md)

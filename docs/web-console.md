@@ -98,3 +98,5 @@ Full-viewport workspace with a draggable vertical splitter and `SPLIT` / `SQL FU
 Customize the console's look and feel with **9 distinct themes** (`btop Terminal`, `btop Daylight`, `Modern Slate`, `Warm Paper & Ink`, `Nordic Glass`, `Arctic Midnight Glass`, `Smoked Charcoal Glass`, `Amber Studio CRT`, and `Midnight Atelier`) and **4 workspace layouts** (`Classic Top Bar`, `Wide Top Bar`, `App Shell (Left Rail)`, and `Compact Focus`):
 - Click **PREVIEW** on any theme or layout to activate a sticky top preview banner (`COMMIT & SAVE` / `REVERT`) and explore every tab before committing.
 - Saved preferences persist system-wide in `~/.local/state/private-memory-vault/ui_prefs.json` (`0600`) and are injected server-side into HTML so reloads never flicker.
+
+> See **[docs/themes.md](themes.md)** for the full ASD-STE100 specification and screenshot gallery of all 9 themes and workspace layouts.

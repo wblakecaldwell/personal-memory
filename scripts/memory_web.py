@@ -1208,7 +1208,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   th, td { text-align: left; padding: 6px 9px; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { color: var(--muted); background: var(--panel2); font-weight: 600; white-space: nowrap; }
   tr:hover td { background: color-mix(in srgb, var(--panel2) 70%, transparent); }
-  .tag { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); background: var(--panel2); border-radius: var(--btn-radius); font-size: 11px; }
+  .tag { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); background: var(--panel2); border-radius: var(--btn-radius); font-size: 11px; white-space: nowrap; }
   .scroll-x { overflow-x: auto; }
   .hidden { display: none !important; }
   .loop-btn {
@@ -1271,7 +1271,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .stage { padding: 8px; border: 1px solid var(--border); background: var(--panel2); }
   .footer-bar {
     position: fixed; bottom: 0; left: 0; right: 0;
-    background: var(--panel2); border-top: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg) 94%, var(--panel));
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border-top: 1px solid var(--border);
     padding: 4px 14px; display: flex; flex-wrap: wrap; gap: 14px; align-items: center;
     font-size: 12px; z-index: 20;
   }
@@ -1390,7 +1392,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     position: sticky; top: 0; left: 0; right: 0; width: 100%;
     display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px;
     padding: 8px 16px; z-index: 35;
-    background: color-mix(in srgb, var(--warn) 14%, var(--panel));
+    background: color-mix(in srgb, var(--warn) 14%, var(--bg));
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
     border-bottom: 2px solid var(--warn);
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
   }
@@ -2157,6 +2160,7 @@ function setTab(name, opts = {}) {
   if (name === "logs") { loadSqlTable(); loadLogs(); }
   if (name === "pipeline") renderPipeline();
   if (name === "settings") renderSettingsPage();
+  window.scrollTo(0, 0);
 }
 
 function toggleTheme() {
