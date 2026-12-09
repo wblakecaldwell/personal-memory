@@ -321,14 +321,39 @@ test.describe("personal-memory Web Console + Open-Loop Evaluator + MCP E2E", () 
     // [3] VECTOR SPACE via keyboard shortcut `3`
     await page.keyboard.press("3");
     await expect(page.locator("#view-vectors")).toBeVisible();
+    await expect(page.locator(".wrap")).toHaveClass(/wide-vectors/);
     await expect(page.locator("#vec-meta")).toContainText("nodes");
     const canvasBox = await page.locator("#vec-canvas").boundingBox();
-    expect(canvasBox && canvasBox.width > 200 && canvasBox.height > 200).toBeTruthy();
+    expect(canvasBox && canvasBox.width > 400 && canvasBox.height >= 400).toBeTruthy();
 
     await page.fill("#vec-query", "SQLite WAL");
     await page.click('button:has-text("PLOT")');
     await expect(page.locator("#vec-legend")).toContainText("SQLite WAL");
     await expect(page.locator("#vec-inspector")).toContainText("NEAREST NEIGHBORS");
+
+    // Clicking a neighbor card peeks it (pulsing on canvas) WITHOUT moving the selected anchor
+    const initialAnchor = (await page.locator("#vec-sel-id").textContent()).trim();
+    const firstNb = page.locator("#vec-nb-list .vec-nb-card").first();
+    const firstNbId = await firstNb.getAttribute("data-nb-id");
+    expect(firstNbId).toBeTruthy();
+    await firstNb.click();
+    await expect(page.locator("#vec-sel-id")).toHaveText(initialAnchor);
+    await expect(firstNb).toHaveClass(/peeking/);
+    await expect(firstNb).toContainText("PEEKING");
+    await expect(page.locator("#vec-legend")).toContainText(`peeking #${firstNbId}`);
+
+    // Clicking JUMP -> in the neighbor card header promotes it to the selected anchor and enables BACK
+    await firstNb.locator(".vec-jump-btn").click();
+    await expect(page.locator("#vec-sel-id")).toHaveText(`#${firstNbId}`);
+    await expect(page.locator("#vec-back-btn")).toBeVisible();
+    await page.click("#vec-back-btn");
+    await expect(page.locator("#vec-sel-id")).toHaveText(initialAnchor);
+
+    // Keyboard peek (`j`) + clear (`Escape`)
+    await page.keyboard.press("j");
+    await expect(page.locator("#vec-nb-list .vec-nb-card.peeking")).toHaveCount(1);
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#vec-nb-list .vec-nb-card.peeking")).toHaveCount(0);
 
     // [4] VAULT via keyboard shortcut `4` (READ and RAW modes)
     await page.keyboard.press("4");

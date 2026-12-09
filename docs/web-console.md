@@ -30,7 +30,8 @@ To run the web console automatically in the background instead of on-demand, con
 | `/` | Jump to Console and focus the hybrid search input |
 | `r` | Trigger an on-demand Tier-3 Markdown backfill |
 | `t` | Toggle dark / light TUI theme |
-| `j` / `k` (or `↓` / `↑`) | *(In `[2] LOOPS`)* Move selection through visible open loops |
+| `j` / `k` (or `↓` / `↑`) | *(In `[2] LOOPS`)* Move selection through visible open loops; *(In `[3] VECTOR SPACE`)* step Peek through nearest neighbors without moving the selected anchor |
+| `Enter` / `Esc` / `Backspace` | *(In `[3] VECTOR SPACE`)* Jump to peeked neighbor (`Enter`), clear Peek (`Esc`), or return to previous anchor (`Backspace`) |
 | `y` / `n` / `s` | *(In `[2] LOOPS`, on `needs_confirm`)* Confirm closed (`y`), keep open (`n`), or snooze (`s`) |
 | `u` | *(In `[2] LOOPS`, on closed item)* Undo closure (`[x]` -> `[ ]` and disable auto-close probe) |
 
@@ -65,7 +66,10 @@ Dedicated triage dashboard for **Open Loops** backed by `scripts/loop_evaluator.
 
 ### `[3] VECTOR SPACE` — 2D PCA & Exact 768D Neighbors
 
-Projects your high-dimensional embeddings into an interactive 2D PCA scatter plot with adjustable cosine edge thresholds and live query plotting. Clicking any node opens the **Atom Inspector** on the right with its exact full-dimensional (`768D`) nearest neighbors and cosine similarities.
+Expands into an ultra-wide split (`max-width: 1760px`) with a large sticky 2D PCA scatter plot on the left, a draggable resize divider, and a wide **Atom Inspector** on the right:
+- Clicking a dot on the canvas pins it as the **Selected Anchor** at the top of the inspector (with a `← BACK` history button) and loads its exact full-dimensional (`768D`) nearest neighbors (`k = 8 | 12 | 18 | 25`) as full multi-line wrapped cards.
+- Clicking any neighbor card **peeks** it in place without moving the selected anchor — expanding its full text/metadata and drawing an animated pulsing concentric ring + highlighted cosine edge on the 2D map.
+- Clicking **`JUMP →`** in any neighbor card's header (or pressing `Enter` while peeking) promotes that neighbor to the new selected anchor.
 
 ![2D PCA vector space](screenshots/web-vectors.png)
 

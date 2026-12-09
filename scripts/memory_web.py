@@ -846,7 +846,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     font-size: 12px; line-height: 1.45;
   }
-  .wrap { max-width: 1280px; margin: 0 auto; padding: 12px 14px 36px; display: flex; flex-direction: column; gap: 10px; }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 12px 14px 36px; display: flex; flex-direction: column; gap: 10px; transition: max-width 0.15s ease; }
+  .wrap.wide-vectors { max-width: min(1760px, 98vw); }
   .box { background: var(--panel); border: 1px solid var(--border); }
   .box-hd {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
@@ -946,7 +947,69 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     padding: 4px 14px; display: flex; flex-wrap: wrap; gap: 14px; align-items: center;
     font-size: 12px; z-index: 20;
   }
-  #vec-canvas { width: 100%; height: 390px; display: block; background: var(--panel2); border: 1px solid var(--border); cursor: crosshair; }
+  .vec-layout { display: flex; align-items: flex-start; gap: 0; width: 100%; }
+  .vec-map-pane { flex: 0 0 var(--vec-split, 58%); min-width: 360px; position: sticky; top: 12px; }
+  .vec-splitter {
+    width: 10px; flex: 0 0 10px; align-self: stretch; cursor: col-resize;
+    display: flex; align-items: center; justify-content: center; user-select: none;
+  }
+  .vec-splitter::after {
+    content: ""; width: 2px; height: 52px; background: var(--border); border-radius: 1px;
+    transition: background 0.15s, height 0.15s;
+  }
+  .vec-splitter:hover::after, .vec-splitter.dragging::after { background: var(--primary); height: 108px; }
+  .vec-inspector-pane {
+    flex: 1 1 42%; min-width: 380px; display: flex; flex-direction: column;
+    max-height: calc(100vh - 108px);
+  }
+  .vec-inspector-body { display: flex; flex-direction: column; gap: 8px; overflow: hidden; flex: 1; min-height: 0; }
+  .vec-anchor-text {
+    margin-top: 6px; padding: 8px 10px; background: var(--panel2); border: 1px solid var(--border);
+    max-height: 140px; overflow-y: auto; line-height: 1.5;
+  }
+  .vec-nb-list {
+    display: flex; flex-direction: column; gap: 6px; overflow-y: auto; flex: 1; min-height: 180px;
+    padding-right: 2px;
+  }
+  .vec-nb-card {
+    border: 1px solid var(--border); border-left: 3px solid transparent;
+    background: var(--panel2); padding: 7px 9px; cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .vec-nb-card:hover { border-color: var(--primary); }
+  .vec-nb-card.peeking {
+    border-color: var(--warn); border-left-color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 10%, var(--panel2));
+  }
+  .vec-nb-hd {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 6px; margin-bottom: 5px;
+  }
+  .vec-nb-body {
+    color: var(--fg); line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .vec-nb-body.expanded {
+    display: block; -webkit-line-clamp: unset; overflow: visible;
+  }
+  .vec-nb-meta { margin-top: 6px; padding-top: 5px; border-top: 1px dotted var(--border); font-size: 11px; }
+  .vec-jump-btn {
+    padding: 2px 7px; font-size: 11px; font-weight: 700;
+    border-color: var(--primary); color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 10%, var(--panel));
+  }
+  .vec-jump-btn:hover { background: var(--primary); color: var(--primary-fg); }
+  #vec-canvas {
+    width: 100%; height: clamp(460px, calc(100vh - 225px), 680px);
+    display: block; background: var(--panel2); border: 1px solid var(--border); cursor: crosshair;
+  }
+  @media (max-width: 1020px) {
+    .vec-layout { flex-direction: column; gap: 10px; }
+    .vec-map-pane { position: static; width: 100%; flex: none; min-width: 0; }
+    .vec-splitter { display: none; }
+    .vec-inspector-pane { width: 100%; flex: none; min-width: 0; max-height: none; }
+    #vec-canvas { height: 420px; }
+  }
   .toast { position: fixed; top: 12px; right: 14px; padding: 6px 10px; background: var(--panel); border: 1px solid var(--primary); color: var(--primary); z-index: 30; }
 </style>
 </head>
@@ -1077,9 +1140,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 2: VECTOR SPACE -->
-  <section id="view-vectors" class="hidden grid g-3">
-    <div class="box col-8">
+  <!-- TAB 3: VECTOR SPACE -->
+  <section id="view-vectors" class="hidden vec-layout">
+    <div class="box vec-map-pane" id="vec-map-pane">
       <div class="box-hd">
         <span class="box-title">├─[ 2D_EMBEDDING_PROJECTION // PCA OF 768D VECTORS ]</span>
         <span id="vec-meta" class="muted">loading...</span>
@@ -1098,12 +1161,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="box col-4">
+    <div class="vec-splitter" id="vec-splitter" title="Drag to resize map vs. neighbors"></div>
+
+    <div class="box vec-inspector-pane" id="vec-inspector-pane">
       <div class="box-hd">
         <span class="box-title">├─[ ATOM_INSPECTOR // 768D ]</span>
-        <span id="vec-sel-id" class="pri">—</span>
+        <div class="row" style="gap:6px;">
+          <button id="vec-back-btn" class="hidden" onclick="goBackVector()" title="Return to previous anchor [Backspace]">← BACK</button>
+          <span id="vec-sel-id" class="pri bold">—</span>
+        </div>
       </div>
-      <div class="box-body" id="vec-inspector">
+      <div class="box-body vec-inspector-body" id="vec-inspector">
         <div class="muted">Click any node on the canvas to inspect its exact 768D cosine neighbors.</div>
       </div>
     </div>
@@ -1203,6 +1271,10 @@ let ACTIVE_TAB = "console";
 let VEC_DATA = null;
 let VEC_SELECTED = null;
 let VEC_NEIGHBORS = null;
+let VEC_PEEK = null;
+let VEC_HISTORY = [];
+let VEC_K = 12;
+let VEC_PULSE_RAF = null;
 let VAULT_FILES = [];
 let VAULT_CUR = null;
 let VAULT_MODE = "read";
@@ -1237,10 +1309,17 @@ function setTab(name) {
     document.getElementById("view-" + t).classList.toggle("hidden", t !== name);
     document.getElementById("t-" + t).classList.toggle("active", t === name);
   });
+  const wrap = document.querySelector(".wrap");
+  if (wrap) wrap.classList.toggle("wide-vectors", name === "vectors");
   if (name === "loops") loadLoopsDashboard();
   if (name === "vectors") {
     if (!VEC_DATA) loadVectorSpace();
-    else requestAnimationFrame(drawVectorCanvas);
+    else {
+      requestAnimationFrame(() => drawVectorCanvas());
+      syncVectorPulse();
+    }
+  } else {
+    stopVectorPulse();
   }
   if (name === "vault" && !VAULT_FILES.length) loadVaultFiles();
   if (name === "logs") { loadSqlTable(); loadLogs(); }
@@ -1631,6 +1710,157 @@ function topicColor(topic) {
   return st.getPropertyValue(map[topic] || "--primary").trim() || "#38bdf8";
 }
 
+function stopVectorPulse() {
+  if (VEC_PULSE_RAF !== null) {
+    cancelAnimationFrame(VEC_PULSE_RAF);
+    VEC_PULSE_RAF = null;
+  }
+}
+
+function syncVectorPulse() {
+  const shouldPulse = Boolean(
+    ACTIVE_TAB === "vectors"
+    && VEC_PEEK !== null
+    && VEC_DATA
+    && VEC_DATA.nodes.some(n => n.id === VEC_PEEK)
+  );
+  if (shouldPulse && VEC_PULSE_RAF === null) {
+    const tick = (now) => {
+      if (ACTIVE_TAB !== "vectors" || VEC_PEEK === null) {
+        VEC_PULSE_RAF = null;
+        return;
+      }
+      drawVectorCanvas(now);
+      VEC_PULSE_RAF = requestAnimationFrame(tick);
+    };
+    VEC_PULSE_RAF = requestAnimationFrame(tick);
+  } else if (!shouldPulse) {
+    stopVectorPulse();
+    if (ACTIVE_TAB === "vectors" && VEC_DATA) drawVectorCanvas();
+  }
+}
+
+function renderVectorLegend() {
+  if (!VEC_DATA) return;
+  const uniqueTopics = [...new Set(VEC_DATA.nodes.map(n => n.topic))];
+  document.getElementById("vec-legend").innerHTML = uniqueTopics.map(t =>
+    `<span><span style="color:${topicColor(t)}">●</span> ${esc(t)}</span>`
+  ).join("")
+    + (VEC_SELECTED !== null ? `<span><span class="bold">●</span> selected #${VEC_SELECTED}</span>` : "")
+    + (VEC_PEEK !== null ? `<span class="warn bold">◎ peeking #${VEC_PEEK}</span>` : "")
+    + (VEC_DATA.query_point ? `<span class="warn">✦ query: "${esc(VEC_DATA.query_point.query)}"</span>` : "")
+    + (VEC_DATA.query_error ? `<span class="err">query embed error: ${esc(VEC_DATA.query_error)}</span>` : "");
+}
+
+function updateVectorBackButton() {
+  const btn = document.getElementById("vec-back-btn");
+  if (!btn) return;
+  if (VEC_HISTORY.length > 0) {
+    const prev = VEC_HISTORY[VEC_HISTORY.length - 1];
+    btn.textContent = `← BACK (#${prev})`;
+    btn.classList.remove("hidden");
+  } else {
+    btn.classList.add("hidden");
+  }
+}
+
+function renderVectorInspector() {
+  const box = document.getElementById("vec-inspector");
+  if (!box || !VEC_NEIGHBORS) return;
+  const n = VEC_NEIGHBORS;
+  const neighbors = n.neighbors || [];
+  const visibleIds = new Set((VEC_DATA && VEC_DATA.nodes ? VEC_DATA.nodes : []).map(x => x.id));
+  const kOpts = [8, 12, 18, 25].map(k =>
+    `<option value="${k}" ${VEC_K === k ? "selected" : ""}>k=${k}</option>`
+  ).join("");
+
+  box.innerHTML = `
+    <div id="vec-anchor-box">
+      <div class="row" style="justify-content:space-between; gap:6px;">
+        <div class="row" style="gap:6px;">
+          <span class="pill pill-pri">● SELECTED #${n.id}</span>
+          <span class="tag"><span style="color:${topicColor(n.topic)}">●</span> ${esc(n.topic)}</span>
+        </div>
+        <span class="muted" style="font-size:11px;">${esc(n.source)} · x${n.merge_count} / acc ${n.access_count}</span>
+      </div>
+      <div class="vec-anchor-text">${esc(n.text)}</div>
+    </div>
+
+    <div class="row" style="justify-content:space-between; gap:6px; padding-top:4px; border-top:1px solid var(--border);">
+      <div class="row" style="gap:6px;">
+        <span class="muted bold">EXACT 768D NEAREST NEIGHBORS (${neighbors.length})</span>
+        ${VEC_PEEK !== null ? `<button id="vec-clear-peek-btn" onclick="clearPeekNeighbor()" title="Clear peek [Esc]">CLEAR PEEK</button>` : `<span class="muted" style="font-size:11px;">click card to peek · [j/k] · [Enter] jump</span>`}
+      </div>
+      <select id="vec-k-select" onchange="setVectorK(this.value)" title="Number of nearest neighbors to show">${kOpts}</select>
+    </div>
+
+    <div class="vec-nb-list" id="vec-nb-list">
+      ${neighbors.map((nb, idx) => {
+        const isPeek = VEC_PEEK === nb.id;
+        const onMap = visibleIds.size === 0 || visibleIds.has(nb.id);
+        const simRatio = Math.max(0, Math.min(1, (nb.cosine - 0.3) / 0.7));
+        return `
+          <div class="vec-nb-card ${isPeek ? 'peeking' : ''}" data-nb-id="${nb.id}" onclick="togglePeekNeighbor(${nb.id})">
+            <div class="vec-nb-hd">
+              <div class="row" style="gap:6px;">
+                <span class="muted">#${idx + 1}</span>
+                <span style="color:${topicColor(nb.topic)}">●</span>
+                <span class="pri bold">#${nb.id}</span>
+                <span class="tag">${esc(nb.topic)}</span>
+                <span class="${nb.cosine >= 0.82 ? 'warn bold' : 'pri'}">${nb.cosine.toFixed(3)}</span>
+                <span class="muted" style="font-size:10px; letter-spacing:-1px;">${asciiBar(simRatio, 8)}</span>
+                ${isPeek ? '<span class="pill pill-warn">◎ PEEKING</span>' : ''}
+                ${!onMap ? '<span class="pill pill-muted" title="Filtered out by current topic selector">OFF-MAP</span>' : ''}
+              </div>
+              <button class="vec-jump-btn" data-jump-id="${nb.id}" onclick="event.stopPropagation(); jumpToNeighbor(${nb.id})" title="Jump selected anchor to #${nb.id}">JUMP →</button>
+            </div>
+            <div class="vec-nb-body ${isPeek ? 'expanded' : ''}">${esc(nb.text)}</div>
+            ${isPeek ? `<div class="vec-nb-meta muted">source: ${esc(nb.source || '—')} · merges: x${nb.merge_count || 1}</div>` : ''}
+          </div>
+        `;
+      }).join("") || '<div class="muted">No neighbors found.</div>'}
+    </div>
+  `;
+}
+
+function togglePeekNeighbor(id) {
+  VEC_PEEK = (VEC_PEEK === id) ? null : id;
+  renderVectorInspector();
+  renderVectorLegend();
+  syncVectorPulse();
+  if (VEC_PEEK !== null) {
+    const card = document.querySelector(`.vec-nb-card[data-nb-id="${VEC_PEEK}"]`);
+    if (card) card.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function clearPeekNeighbor() {
+  if (VEC_PEEK === null) return;
+  VEC_PEEK = null;
+  renderVectorInspector();
+  renderVectorLegend();
+  syncVectorPulse();
+}
+
+function jumpToNeighbor(id) {
+  selectVectorNode(id, { pushHistory: true });
+}
+
+function goBackVector() {
+  if (!VEC_HISTORY.length) return;
+  const prev = VEC_HISTORY.pop();
+  updateVectorBackButton();
+  selectVectorNode(prev, { pushHistory: false });
+}
+
+async function setVectorK(val) {
+  const nextK = Math.max(1, Math.min(25, parseInt(val, 10) || 12));
+  VEC_K = nextK;
+  if (VEC_SELECTED !== null) {
+    await selectVectorNode(VEC_SELECTED, { pushHistory: false, keepPeek: true });
+  }
+}
+
 async function loadVectorSpace() {
   const topic = document.getElementById("vec-topic").value;
   const thresh = document.getElementById("vec-thresh").value;
@@ -1640,54 +1870,49 @@ async function loadVectorSpace() {
     VEC_DATA = await api(`/api/vectors?topic=${encodeURIComponent(topic)}&threshold=${thresh}&q=${encodeURIComponent(q)}`);
     document.getElementById("vec-meta").textContent =
       `${VEC_DATA.count} nodes (${VEC_DATA.dim}d) · ${VEC_DATA.edges.length} edges · ${VEC_DATA.condense_pairs} condense pairs`;
-    const uniqueTopics = [...new Set(VEC_DATA.nodes.map(n => n.topic))];
-    document.getElementById("vec-legend").innerHTML = uniqueTopics.map(t =>
-      `<span><span style="color:${topicColor(t)}">●</span> ${esc(t)}</span>`
-    ).join("") + (VEC_DATA.query_point ? `<span class="warn">✦ query: "${esc(VEC_DATA.query_point.query)}"</span>` : "")
-      + (VEC_DATA.query_error ? `<span class="err">query embed error: ${esc(VEC_DATA.query_error)}</span>` : "");
+    renderVectorLegend();
     if (!VEC_SELECTED && VEC_DATA.nodes.length) {
-      await selectVectorNode(VEC_DATA.nodes[0].id);
+      await selectVectorNode(VEC_DATA.nodes[0].id, { pushHistory: false });
     } else {
-      drawVectorCanvas();
+      if (VEC_NEIGHBORS) renderVectorInspector();
+      syncVectorPulse();
     }
   } catch (e) {
     document.getElementById("vec-meta").textContent = "error: " + e.message;
   }
 }
 
-async function selectVectorNode(id) {
+async function selectVectorNode(id, opts = {}) {
+  const pushHistory = opts.pushHistory !== undefined ? opts.pushHistory : (VEC_SELECTED !== null && VEC_SELECTED !== id);
+  if (pushHistory && VEC_SELECTED !== null && VEC_SELECTED !== id) {
+    VEC_HISTORY.push(VEC_SELECTED);
+    if (VEC_HISTORY.length > 30) VEC_HISTORY.shift();
+  }
   VEC_SELECTED = id;
+  if (!opts.keepPeek) VEC_PEEK = null;
   document.getElementById("vec-sel-id").textContent = "#" + id;
+  updateVectorBackButton();
   try {
-    VEC_NEIGHBORS = await api(`/api/vectors/neighbors?id=${id}&k=8`);
-    const n = VEC_NEIGHBORS;
-    document.getElementById("vec-inspector").innerHTML = `
-      <div class="kv"><span class="muted">TOPIC</span><span class="pri">${esc(n.topic)}</span></div>
-      <div class="kv"><span class="muted">SOURCE</span><span>${esc(n.source)}</span></div>
-      <div class="kv"><span class="muted">MERGES / ACCESS</span><span>x${n.merge_count} / ${n.access_count}</span></div>
-      <div style="margin:8px 0; padding:8px; background:var(--panel2); border:1px solid var(--border);">${esc(n.text)}</div>
-      <div class="muted bold" style="margin:8px 0 4px;">EXACT 768D NEAREST NEIGHBORS</div>
-      ${(n.neighbors || []).map(nb => `
-        <button class="file-btn" onclick="selectVectorNode(${nb.id})">
-          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#${nb.id} [${esc(nb.topic)}] ${esc(nb.text.slice(0,42))}</span>
-          <span class="${nb.cosine >= 0.82 ? 'warn bold' : 'pri'}">${nb.cosine.toFixed(3)}</span>
-        </button>
-      `).join("")}
-    `;
+    VEC_NEIGHBORS = await api(`/api/vectors/neighbors?id=${id}&k=${VEC_K}`);
+    if (VEC_PEEK !== null && !(VEC_NEIGHBORS.neighbors || []).some(nb => nb.id === VEC_PEEK)) {
+      VEC_PEEK = null;
+    }
+    renderVectorInspector();
+    renderVectorLegend();
   } catch (e) {
     document.getElementById("vec-inspector").innerHTML = `<div class="err">${esc(e.message)}</div>`;
   }
-  drawVectorCanvas();
+  syncVectorPulse();
 }
 
 function jumpToVector(id) {
   setTab("vectors");
-  const go = () => selectVectorNode(id);
+  const go = () => selectVectorNode(id, { pushHistory: true });
   if (!VEC_DATA) loadVectorSpace().then(go);
   else go();
 }
 
-function drawVectorCanvas() {
+function drawVectorCanvas(nowMs) {
   const canvas = document.getElementById("vec-canvas");
   if (!canvas || !VEC_DATA) return;
   const dpr = window.devicePixelRatio || 1;
@@ -1701,6 +1926,7 @@ function drawVectorCanvas() {
 
   const st = getComputedStyle(document.documentElement);
   const border = st.getPropertyValue("--border").trim();
+  const panel = st.getPropertyValue("--panel").trim();
   const fg = st.getPropertyValue("--fg").trim();
   const muted = st.getPropertyValue("--muted").trim();
   const pri = st.getPropertyValue("--primary").trim();
@@ -1714,9 +1940,10 @@ function drawVectorCanvas() {
   ctx.globalAlpha = 1;
 
   const byId = new Map(VEC_DATA.nodes.map(n => [n.id, n]));
+  const hasPeekOnMap = Boolean(VEC_PEEK !== null && byId.has(VEC_PEEK));
 
   // Background threshold edges
-  ctx.strokeStyle = border; ctx.lineWidth = 1; ctx.globalAlpha = 0.45;
+  ctx.strokeStyle = border; ctx.lineWidth = 1; ctx.globalAlpha = hasPeekOnMap ? 0.22 : 0.45;
   for (const e of VEC_DATA.edges) {
     const a = byId.get(e.a), b = byId.get(e.b);
     if (!a || !b) continue;
@@ -1727,31 +1954,101 @@ function drawVectorCanvas() {
   // Highlight selected node's exact 768D neighbors
   if (VEC_SELECTED && byId.has(VEC_SELECTED) && VEC_NEIGHBORS) {
     const sel = byId.get(VEC_SELECTED);
-    ctx.strokeStyle = pri; ctx.lineWidth = 1.6;
+    ctx.strokeStyle = pri; ctx.lineWidth = 1.5;
     for (const nb of (VEC_NEIGHBORS.neighbors || []).slice(0, 5)) {
+      if (nb.id === VEC_PEEK) continue;
       const target = byId.get(nb.id);
       if (!target) continue;
-      ctx.globalAlpha = 0.7;
+      ctx.globalAlpha = hasPeekOnMap ? 0.3 : 0.65;
       ctx.beginPath(); ctx.moveTo(sel.x * W, sel.y * H); ctx.lineTo(target.x * W, target.y * H); ctx.stroke();
+      if (!hasPeekOnMap) {
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = muted; ctx.font = "11px monospace";
+        ctx.fillText(nb.cosine.toFixed(2), ((sel.x + target.x) * W) / 2 + 3, ((sel.y + target.y) * H) / 2 - 3);
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // Emphasized connecting edge from anchor to peeked neighbor
+    if (hasPeekOnMap) {
+      const peekNode = byId.get(VEC_PEEK);
+      const peekMeta = (VEC_NEIGHBORS.neighbors || []).find(nb => nb.id === VEC_PEEK);
+      ctx.strokeStyle = warn; ctx.lineWidth = 2.4; ctx.globalAlpha = 0.92;
+      ctx.beginPath(); ctx.moveTo(sel.x * W, sel.y * H); ctx.lineTo(peekNode.x * W, peekNode.y * H); ctx.stroke();
       ctx.globalAlpha = 1;
-      ctx.fillStyle = muted; ctx.font = "11px monospace";
-      ctx.fillText(nb.cosine.toFixed(2), ((sel.x + target.x) * W) / 2 + 3, ((sel.y + target.y) * H) / 2 - 3);
+      if (peekMeta) {
+        const mx = ((sel.x + peekNode.x) * W) / 2;
+        const my = ((sel.y + peekNode.y) * H) / 2;
+        const lbl = `cos ${peekMeta.cosine.toFixed(3)}`;
+        ctx.font = "bold 11px monospace";
+        const tw = ctx.measureText(lbl).width + 10;
+        ctx.fillStyle = panel;
+        ctx.strokeStyle = warn;
+        ctx.lineWidth = 1;
+        ctx.fillRect(mx - tw / 2, my - 10, tw, 18);
+        ctx.strokeRect(mx - tw / 2, my - 10, tw, 18);
+        ctx.fillStyle = warn;
+        ctx.fillText(lbl, mx - tw / 2 + 5, my + 3);
+      }
     }
   }
 
-  // Nodes
+  // Nodes (draw unselected first, then peeked & selected on top)
   for (const n of VEC_DATA.nodes) {
+    if (n.id === VEC_SELECTED || n.id === VEC_PEEK) continue;
     const x = n.x * W, y = n.y * H;
-    const isSel = n.id === VEC_SELECTED;
     ctx.beginPath();
-    ctx.arc(x, y, isSel ? 7 : 4.5, 0, Math.PI * 2);
+    ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+    ctx.globalAlpha = hasPeekOnMap ? 0.65 : 1;
     ctx.fillStyle = topicColor(n.topic);
     ctx.fill();
-    if (isSel) {
-      ctx.strokeStyle = fg; ctx.lineWidth = 2; ctx.stroke();
-      ctx.fillStyle = fg; ctx.font = "12px monospace";
-      ctx.fillText("#" + n.id, x + 9, y + 4);
-    }
+  }
+  ctx.globalAlpha = 1;
+
+  // Peeked neighbor with smooth pulsing concentric rings
+  if (hasPeekOnMap) {
+    const pn = byId.get(VEC_PEEK);
+    const px = pn.x * W, py = pn.y * H;
+    const t = ((typeof nowMs === "number" ? nowMs : performance.now()) % 1400) / 1400;
+
+    // Outer expanding wave
+    ctx.beginPath();
+    ctx.arc(px, py, 8 + t * 18, 0, Math.PI * 2);
+    ctx.strokeStyle = warn;
+    ctx.lineWidth = 2.2;
+    ctx.globalAlpha = (1 - t) * 0.85;
+    ctx.stroke();
+
+    // Inner breathing ring
+    ctx.beginPath();
+    ctx.arc(px, py, 9.5 + Math.sin(t * Math.PI * 2) * 2, 0, Math.PI * 2);
+    ctx.strokeStyle = warn;
+    ctx.lineWidth = 2;
+    ctx.globalAlpha = 0.95;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // Highlighted node fill
+    ctx.beginPath();
+    ctx.arc(px, py, 6.5, 0, Math.PI * 2);
+    ctx.fillStyle = topicColor(pn.topic);
+    ctx.fill();
+    ctx.strokeStyle = warn; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = warn; ctx.font = "bold 12px monospace";
+    ctx.fillText("◎ #" + pn.id, px + 12, py + 4);
+  }
+
+  // Selected anchor node on top
+  if (VEC_SELECTED !== null && byId.has(VEC_SELECTED)) {
+    const sn = byId.get(VEC_SELECTED);
+    const sx = sn.x * W, sy = sn.y * H;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 7.5, 0, Math.PI * 2);
+    ctx.fillStyle = topicColor(sn.topic);
+    ctx.fill();
+    ctx.strokeStyle = fg; ctx.lineWidth = 2.2; ctx.stroke();
+    ctx.fillStyle = fg; ctx.font = "bold 12px monospace";
+    ctx.fillText("#" + sn.id, sx + 10, sy + 4);
   }
 
   // Query crosshair if plotted
@@ -1781,8 +2078,38 @@ document.getElementById("vec-canvas").addEventListener("click", (e) => {
     const d = Math.hypot(n.x * rect.width - mx, n.y * rect.height - my);
     if (d < best) { best = d; hit = n; }
   }
-  if (hit) selectVectorNode(hit.id);
+  if (hit) selectVectorNode(hit.id, { pushHistory: true });
 });
+
+// Draggable splitter between 2D map and inspector
+(function initVectorSplitter() {
+  const splitter = document.getElementById("vec-splitter");
+  const container = document.getElementById("view-vectors");
+  if (!splitter || !container) return;
+  let dragging = false;
+  splitter.addEventListener("mousedown", (e) => {
+    dragging = true;
+    splitter.classList.add("dragging");
+    document.body.style.cursor = "col-resize";
+    e.preventDefault();
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const rect = container.getBoundingClientRect();
+    if (!rect.width) return;
+    const pct = Math.max(38, Math.min(72, ((e.clientX - rect.left) / rect.width) * 100));
+    container.style.setProperty("--vec-split", pct.toFixed(1) + "%");
+    drawVectorCanvas();
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove("dragging");
+    document.body.style.cursor = "";
+    drawVectorCanvas();
+  });
+})();
+
 window.addEventListener("resize", () => { if (VEC_DATA) drawVectorCanvas(); });
 
 // VAULT
@@ -1938,6 +2265,37 @@ document.addEventListener("keydown", (e) => {
       resolveLoopAction(sel.loop_id, "snooze");
     } else if (sel && (sel.status === "auto_closed" || sel.status === "closed_manual") && e.key === "u") {
       resolveLoopAction(sel.loop_id, "undo");
+    }
+  } else if (ACTIVE_TAB === "vectors" && VEC_NEIGHBORS) {
+    const nbs = VEC_NEIGHBORS.neighbors || [];
+    const idx = nbs.findIndex(nb => nb.id === VEC_PEEK);
+    if ((e.key === "j" || e.key === "ArrowDown") && nbs.length) {
+      e.preventDefault();
+      const next = nbs[idx < 0 ? 0 : (idx + 1) % nbs.length];
+      VEC_PEEK = next.id;
+      renderVectorInspector();
+      renderVectorLegend();
+      syncVectorPulse();
+      const card = document.querySelector(`.vec-nb-card[data-nb-id="${next.id}"]`);
+      if (card) card.scrollIntoView({ block: "nearest" });
+    } else if ((e.key === "k" || e.key === "ArrowUp") && nbs.length) {
+      e.preventDefault();
+      const prev = nbs[idx < 0 ? nbs.length - 1 : (idx - 1 + nbs.length) % nbs.length];
+      VEC_PEEK = prev.id;
+      renderVectorInspector();
+      renderVectorLegend();
+      syncVectorPulse();
+      const card = document.querySelector(`.vec-nb-card[data-nb-id="${prev.id}"]`);
+      if (card) card.scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter" && VEC_PEEK !== null) {
+      e.preventDefault();
+      jumpToNeighbor(VEC_PEEK);
+    } else if (e.key === "Escape" && VEC_PEEK !== null) {
+      e.preventDefault();
+      clearPeekNeighbor();
+    } else if (e.key === "Backspace" && VEC_HISTORY.length > 0) {
+      e.preventDefault();
+      goBackVector();
     }
   }
 });
