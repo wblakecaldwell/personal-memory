@@ -645,7 +645,10 @@ def run_consolidation_sweep(
         remaining_sessions = max(0, len(pending) - len(included))
 
         try:
-            runner_name, binary_path = transcript_sources.resolve_runner(agentapi_override=AGENTAPI_BIN)
+            runner_name, binary_path = transcript_sources.resolve_runner(
+                agentapi_override=AGENTAPI_BIN,
+                require_env=True,
+            )
         except RuntimeError as exc:
             log(f"runner resolution failed: {exc}")
             return {"status": "error", "stderr": str(exc)}

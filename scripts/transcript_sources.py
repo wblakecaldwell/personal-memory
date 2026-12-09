@@ -1029,17 +1029,30 @@ def resolve_runner(
     config_file: Path | None = None,
     *,
     agentapi_override: str | None = None,
+    require_env: bool = False,
 ) -> tuple[str, str]:
     configured = memory_config.get_setting("MEMORY_CONSOLIDATOR_RUNNER", "auto", config_file).strip().lower()
     available = detect_runners()
     if agentapi_override and Path(agentapi_override).exists():
         available["agentapi"] = agentapi_override
 
+    has_ls_addr = bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip())
+
     if configured in ("", "auto"):
+        skipped_agentapi = False
         for name in RUNNER_ORDER:
             path = available.get(name)
-            if path and Path(path).exists():
-                return name, path
+            if not (path and Path(path).exists()):
+                continue
+            if name == "agentapi" and require_env and not has_ls_addr:
+                skipped_agentapi = True
+                continue
+            return name, path
+        if skipped_agentapi:
+            raise RuntimeError(
+                "agentapi requires ANTIGRAVITY_LS_ADDRESS (run inside Antigravity sidecar) "
+                "and no fallback CLI (claude, codex) was found."
+            )
         raise RuntimeError(
             "No consolidation runner CLI found (checked agentapi, claude, codex). "
             "Install Antigravity, Claude Code, or Codex, or set MEMORY_CONSOLIDATOR_RUNNER."
@@ -1061,6 +1074,11 @@ def resolve_runner(
     path = available.get(canonical)
     if not path:
         raise RuntimeError(f"Configured consolidation runner '{canonical}' not found in PATH.")
+    if canonical == "agentapi" and require_env and not has_ls_addr:
+        raise RuntimeError(
+            "Configured runner 'agentapi' requires ANTIGRAVITY_LS_ADDRESS "
+            "(run via Antigravity sidecar, or set MEMORY_CONSOLIDATOR_RUNNER=claude|codex)."
+        )
     return canonical, path
 
 

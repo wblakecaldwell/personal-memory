@@ -421,6 +421,23 @@ class TranscriptSourcesTestCase(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 ts.resolve_runner()
 
+        # When require_env=True and ANTIGRAVITY_LS_ADDRESS is unset, auto falls back from agentapi to claude
+        all_runners = {
+            "agentapi": str(fake_bin / "agentapi"),
+            "claude": str(fake_bin / "claude"),
+            "codex": str(fake_bin / "codex"),
+        }
+        with (
+            mock.patch.object(ts, "detect_runners", return_value=all_runners),
+            mock.patch.dict(os.environ, {"ANTIGRAVITY_LS_ADDRESS": ""}, clear=False),
+        ):
+            self.assertEqual(ts.resolve_runner(require_env=True)[0], "claude")
+        with (
+            mock.patch.object(ts, "detect_runners", return_value=all_runners),
+            mock.patch.dict(os.environ, {"ANTIGRAVITY_LS_ADDRESS": "localhost:12345"}, clear=False),
+        ):
+            self.assertEqual(ts.resolve_runner(require_env=True)[0], "agentapi")
+
         # Verify least-privilege commands
         cmd_ag = ts.build_runner_command("agentapi", "/bin/agentapi", "PROMPT", self.vault_dir)
         self.assertIn("--model=flash", cmd_ag)
