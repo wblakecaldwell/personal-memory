@@ -344,10 +344,10 @@ test.describe("personal-memory Web Console + Open-Loop Evaluator + MCP E2E", () 
 
     // Clicking JUMP -> in the neighbor card header promotes it to the selected anchor and enables BACK
     await firstNb.locator(".vec-jump-btn").click();
-    await expect(page.locator("#vec-sel-id")).toHaveText(`#${firstNbId}`);
+    await expect(page.locator("#vec-anchor-box")).toContainText(`SELECTED #${firstNbId}`);
     await expect(page.locator("#vec-back-btn")).toBeVisible();
     await page.click("#vec-back-btn");
-    await expect(page.locator("#vec-sel-id")).toHaveText(initialAnchor);
+    await expect(page.locator("#vec-anchor-box")).toContainText(`SELECTED ${initialAnchor}`);
 
     // Keyboard peek (`j`) + clear (`Escape`)
     await page.keyboard.press("j");
@@ -448,6 +448,50 @@ test.describe("personal-memory Web Console + Open-Loop Evaluator + MCP E2E", () 
     await page.reload();
     await expect(page.locator("#view-console")).toBeVisible();
     await expect(page.locator("#t-console")).toHaveClass(/active/);
+
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("Tab [7] SETTINGS: 9 themes, 4 layouts, live preview/revert across tabs, and system-sticky save", async ({ page }) => {
+    const consoleErrors = [];
+    page.on("pageerror", (e) => consoleErrors.push(e.message));
+
+    await page.goto(`${srv.info.url}/?tab=settings`);
+    await expect(page.locator("#view-settings")).toBeVisible();
+    await expect(page.locator("#theme-gallery .theme-card")).toHaveCount(9);
+    await expect(page.locator("#layout-gallery .theme-card")).toHaveCount(4);
+
+    // Preview Arctic Midnight Glass + Sidebar layout, poke around Console, then REVERT
+    await page.click('[data-theme-card="arctic"] button:has-text("PREVIEW")');
+    await page.click('[data-layout-card="sidebar"] button:has-text("PREVIEW")');
+    await expect(page.locator("#preview-banner")).toBeVisible();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "arctic");
+    await expect(page.locator("html")).toHaveAttribute("data-layout", "sidebar");
+
+    await page.click("#t-console");
+    await expect(page.locator("#view-console")).toBeVisible();
+    await expect(page.locator("#preview-banner")).toBeVisible();
+    await page.click("#preview-cancel-btn");
+    await expect(page.locator("#preview-banner")).toBeHidden();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(page.locator("html")).toHaveAttribute("data-layout", "topbar");
+
+    // Preview Smoked Charcoal Glass + Wide Top Bar, then COMMIT & SAVE and verify persistence after reload
+    await page.click("#t-settings");
+    await page.click('[data-theme-card="charcoal"] button:has-text("PREVIEW")');
+    await page.click('[data-layout-card="wide-topbar"] button:has-text("PREVIEW")');
+    await page.click("#preview-commit-btn");
+    await expect(page.locator("#preview-banner")).toBeHidden();
+
+    await page.reload();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "charcoal");
+    await expect(page.locator("html")).toHaveAttribute("data-layout", "wide-topbar");
+
+    // Reset back to dark + topbar so subsequent tests start cleanly
+    await page.click('[data-theme-card="dark"] button:has-text("APPLY & SAVE")');
+    await page.click('[data-layout-card="topbar"] button:has-text("APPLY & SAVE")');
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(page.locator("html")).toHaveAttribute("data-layout", "topbar");
 
     expect(consoleErrors).toEqual([]);
   });

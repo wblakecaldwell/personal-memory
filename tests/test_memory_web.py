@@ -214,6 +214,46 @@ class MemoryWebTestCase(unittest.TestCase):
         md = (self.vault / "memory" / "open-loops.md").read_text(encoding="utf-8")
         self.assertIn("- [x] Ship localhost web dashboard", md)
 
+    def test_ui_prefs_csrf_validation_persistence_and_ssr_injection(self) -> None:
+        # Default prefs
+        st, raw = self._req("/api/ui/prefs")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw), {"theme": "dark", "layout": "topbar"})
+
+        # Missing CSRF -> 403
+        st, _ = self._req(
+            "/api/ui/prefs",
+            method="POST",
+            body={"theme": "charcoal", "layout": "wide-topbar"},
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 403)
+
+        # Invalid theme -> 400
+        st, _ = self._req(
+            "/api/ui/prefs",
+            method="POST",
+            body={"theme": "nonexistent-theme"},
+            headers={"Content-Type": "application/json", "X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(st, 400)
+
+        # Valid CSRF -> persists to STATE/ui_prefs.json and injects into SSR HTML
+        st, raw = self._req(
+            "/api/ui/prefs",
+            method="POST",
+            body={"theme": "arctic", "layout": "wide-topbar"},
+            headers={"Content-Type": "application/json", "X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw), {"theme": "arctic", "layout": "wide-topbar"})
+        self.assertTrue((self.state / "ui_prefs.json").is_file())
+
+        st, html = self._req("/")
+        self.assertEqual(st, 200)
+        self.assertIn('data-theme="arctic"', html)
+        self.assertIn('data-layout="wide-topbar"', html)
+
     def test_demo_mode_creates_isolated_vault_and_serves_canned_data(self) -> None:
         orig_env = {k: os.environ.get(k) for k in ("MEMORY_CONFIG_FILE", "MEMORY_VAULT", "MEMORY_STATE")}
         orig_embed = memory_store.embed_texts

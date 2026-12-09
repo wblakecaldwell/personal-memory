@@ -789,22 +789,94 @@ def read_logs(paths: memory_config.MemoryPaths | None = None, tail_lines: int = 
 
 
 # ---------------------------------------------------------------------------
+# System-Sticky UI Preferences (Theme + Layout)
+# ---------------------------------------------------------------------------
+
+UI_THEMES: tuple[str, ...] = ("dark", "light", "modern", "editorial", "nordic", "arctic", "charcoal", "amber", "atelier")
+UI_LAYOUTS: tuple[str, ...] = ("topbar", "wide-topbar", "sidebar", "zen")
+
+
+def _ui_prefs_path(paths: memory_config.MemoryPaths | None = None) -> Path:
+    p = paths or memory_config.resolve_paths()
+    return p.state_dir / "ui_prefs.json"
+
+
+def load_ui_prefs(paths: memory_config.MemoryPaths | None = None) -> dict[str, str]:
+    prefs = {"theme": "dark", "layout": "topbar"}
+    try:
+        fp = _ui_prefs_path(paths)
+        if fp.is_file():
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                t = str(raw.get("theme", "")).strip().lower()
+                l = str(raw.get("layout", "")).strip().lower()
+                if t in UI_THEMES:
+                    prefs["theme"] = t
+                if l in UI_LAYOUTS:
+                    prefs["layout"] = l
+    except Exception:
+        pass
+    return prefs
+
+
+def save_ui_prefs(
+    *,
+    theme: str | None = None,
+    layout: str | None = None,
+    paths: memory_config.MemoryPaths | None = None,
+) -> dict[str, str]:
+    current = load_ui_prefs(paths)
+    if theme is not None:
+        t = str(theme).strip().lower()
+        if t not in UI_THEMES:
+            raise ValueError(f"Unsupported theme {theme!r}; expected one of {', '.join(UI_THEMES)}")
+        current["theme"] = t
+    if layout is not None:
+        l = str(layout).strip().lower()
+        if l not in UI_LAYOUTS:
+            raise ValueError(f"Unsupported layout {layout!r}; expected one of {', '.join(UI_LAYOUTS)}")
+        current["layout"] = l
+    fp = _ui_prefs_path(paths)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(fp.parent, 0o700)
+    except OSError:
+        pass
+    tmp = fp.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(fp)
+    return current
+
+
+# ---------------------------------------------------------------------------
 # Self-Contained btop TUI HTML/CSS/JS Frontend (100% Offline, Zero CDNs)
 # ---------------------------------------------------------------------------
 
 def render_html(csrf_token: str, port: int) -> str:
-    return HTML_TEMPLATE.replace("__CSRF_TOKEN__", csrf_token).replace("__PORT__", str(port))
+    prefs = load_ui_prefs()
+    return (
+        HTML_TEMPLATE.replace("__CSRF_TOKEN__", csrf_token)
+        .replace("__PORT__", str(port))
+        .replace("__UI_THEME__", prefs["theme"])
+        .replace("__UI_LAYOUT__", prefs["layout"])
+        .replace("__UI_PREFS_JSON__", json.dumps(prefs))
+    )
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="__UI_THEME__" data-layout="__UI_LAYOUT__">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>personal-memory // btop console</title>
+<title>personal-memory // console</title>
 <style>
   :root {
     --bg: #0b0e14;
+    --bg-image: none;
     --panel: #111622;
     --panel2: #0e131d;
     --border: #243047;
@@ -820,6 +892,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --c3: #fbbf24;
     --c4: #f472b6;
     --c5: #a78bfa;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --font-ui: var(--font-mono);
+    --font-head: var(--font-mono);
+    --font-size: 12px;
+    --line-height: 1.45;
+    --radius: 0px;
+    --btn-radius: 0px;
+    --shadow: none;
+    --box-pad: 10px;
+    --hd-pad: 6px 10px;
+    --gap: 10px;
+    --glass-blur: none;
   }
   [data-theme="light"] {
     --bg: #f3f5f8;
@@ -839,24 +923,241 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --c4: #db2777;
     --c5: #7c3aed;
   }
+  [data-theme="modern"] {
+    --bg: #0c0e14;
+    --bg-image: radial-gradient(ellipse 80% 45% at 50% -10%, rgba(99, 102, 241, 0.16), transparent 65%);
+    --panel: #141722;
+    --panel2: #191d2b;
+    --border: rgba(148, 163, 184, 0.16);
+    --fg: #eef2ff;
+    --muted: #94a3b8;
+    --primary: #818cf8;
+    --primary-fg: #0d1021;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #fb7185;
+    --c1: #818cf8;
+    --c2: #34d399;
+    --c3: #fbbf24;
+    --c4: #f472b6;
+    --c5: #38bdf8;
+    --font-ui: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    --font-head: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    --font-size: 13px;
+    --line-height: 1.5;
+    --radius: 12px;
+    --btn-radius: 8px;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.28), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+    --box-pad: 14px;
+    --hd-pad: 10px 14px;
+    --gap: 14px;
+  }
+  [data-theme="editorial"] {
+    --bg: #f6f1e7;
+    --bg-image: linear-gradient(180deg, #faf6ee 0%, #f3ede0 100%);
+    --panel: #fffdf8;
+    --panel2: #f8f3e9;
+    --border: #dfd6c4;
+    --fg: #26201a;
+    --muted: #6e6355;
+    --primary: #b84a27;
+    --primary-fg: #fffdf8;
+    --ok: #256f49;
+    --warn: #b4690e;
+    --err: #b42318;
+    --c1: #b84a27;
+    --c2: #256f49;
+    --c3: #b4690e;
+    --c4: #9d3b66;
+    --c5: #3b5b9d;
+    --font-ui: -apple-system, BlinkMacSystemFont, "Avenir Next", "Segoe UI", sans-serif;
+    --font-head: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --font-size: 13.5px;
+    --line-height: 1.56;
+    --radius: 6px;
+    --btn-radius: 5px;
+    --shadow: 0 2px 10px rgba(68, 52, 32, 0.06);
+    --box-pad: 15px;
+    --hd-pad: 10px 15px;
+    --gap: 14px;
+  }
+  [data-theme="nordic"] {
+    --bg: #eaf1f7;
+    --bg-image: radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.18), transparent 40%), radial-gradient(circle at 88% 12%, rgba(99, 102, 241, 0.12), transparent 42%);
+    --panel: rgba(255, 255, 255, 0.78);
+    --panel2: rgba(244, 248, 252, 0.85);
+    --border: rgba(148, 163, 184, 0.34);
+    --fg: #132238;
+    --muted: #526580;
+    --primary: #0284c7;
+    --primary-fg: #ffffff;
+    --ok: #0d9488;
+    --warn: #d97706;
+    --err: #e11d48;
+    --c1: #0284c7;
+    --c2: #0d9488;
+    --c3: #d97706;
+    --c4: #db2777;
+    --c5: #6366f1;
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    --font-head: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    --font-size: 13px;
+    --line-height: 1.5;
+    --radius: 16px;
+    --btn-radius: 999px;
+    --shadow: 0 10px 28px rgba(15, 35, 66, 0.07), 0 1px 0 rgba(255, 255, 255, 0.8) inset;
+    --box-pad: 14px;
+    --hd-pad: 10px 16px;
+    --gap: 14px;
+    --glass-blur: blur(14px);
+  }
+  [data-theme="arctic"] {
+    --bg: #09101a;
+    --bg-image: radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.22), transparent 42%), radial-gradient(circle at 88% 16%, rgba(45, 212, 191, 0.14), transparent 45%);
+    --panel: rgba(18, 28, 43, 0.72);
+    --panel2: rgba(24, 36, 54, 0.78);
+    --border: rgba(148, 197, 245, 0.20);
+    --fg: #e8f2fc;
+    --muted: #8ea8c6;
+    --primary: #38bdf8;
+    --primary-fg: #061522;
+    --ok: #2dd4bf;
+    --warn: #fbbf24;
+    --err: #fb7185;
+    --c1: #38bdf8;
+    --c2: #2dd4bf;
+    --c3: #fbbf24;
+    --c4: #f472b6;
+    --c5: #818cf8;
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    --font-head: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    --font-size: 13px;
+    --line-height: 1.5;
+    --radius: 16px;
+    --btn-radius: 999px;
+    --shadow: 0 14px 36px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.07) inset;
+    --box-pad: 14px;
+    --hd-pad: 10px 16px;
+    --gap: 14px;
+    --glass-blur: blur(18px);
+  }
+  [data-theme="charcoal"] {
+    --bg: #111215;
+    --bg-image: radial-gradient(circle at 15% 6%, rgba(255, 255, 255, 0.065), transparent 42%), radial-gradient(circle at 85% 18%, rgba(96, 165, 250, 0.12), transparent 45%);
+    --panel: rgba(28, 30, 36, 0.78);
+    --panel2: rgba(36, 39, 46, 0.82);
+    --border: rgba(255, 255, 255, 0.12);
+    --fg: #f1f3f6;
+    --muted: #9aa0ac;
+    --primary: #60a5fa;
+    --primary-fg: #0b1424;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --c1: #60a5fa;
+    --c2: #34d399;
+    --c3: #fbbf24;
+    --c4: #f472b6;
+    --c5: #a78bfa;
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    --font-head: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    --font-size: 13px;
+    --line-height: 1.5;
+    --radius: 16px;
+    --btn-radius: 999px;
+    --shadow: 0 14px 36px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.07) inset;
+    --box-pad: 14px;
+    --hd-pad: 10px 16px;
+    --gap: 14px;
+    --glass-blur: blur(18px);
+  }
+  [data-theme="amber"] {
+    --bg: #0f0b06;
+    --bg-image: repeating-linear-gradient(0deg, rgba(245, 158, 11, 0.028) 0px, rgba(245, 158, 11, 0.028) 1px, transparent 1px, transparent 3px);
+    --panel: #171109;
+    --panel2: #120d07;
+    --border: #4a3518;
+    --fg: #fce7b2;
+    --muted: #a68652;
+    --primary: #f59e0b;
+    --primary-fg: #140d04;
+    --ok: #84cc16;
+    --warn: #fb923c;
+    --err: #ef4444;
+    --c1: #f59e0b;
+    --c2: #84cc16;
+    --c3: #fb923c;
+    --c4: #f472b6;
+    --c5: #38bdf8;
+    --font-ui: var(--font-mono);
+    --font-head: var(--font-mono);
+    --font-size: 12.5px;
+    --line-height: 1.48;
+    --radius: 4px;
+    --btn-radius: 3px;
+    --shadow: 0 0 0 1px rgba(245, 158, 11, 0.08), 0 6px 20px rgba(0, 0, 0, 0.45);
+    --box-pad: 11px;
+    --hd-pad: 7px 11px;
+    --gap: 11px;
+  }
+  [data-theme="atelier"] {
+    --bg: #16141f;
+    --bg-image: radial-gradient(ellipse 70% 45% at 85% 0%, rgba(235, 111, 146, 0.11), transparent 60%);
+    --panel: #1f1c2b;
+    --panel2: #262235;
+    --border: rgba(196, 167, 231, 0.16);
+    --fg: #e8e2f5;
+    --muted: #9890ad;
+    --primary: #eb6f92;
+    --primary-fg: #1b121c;
+    --ok: #9ccfd8;
+    --warn: #f6c177;
+    --err: #f38ba8;
+    --c1: #eb6f92;
+    --c2: #9ccfd8;
+    --c3: #f6c177;
+    --c4: #c4a7e7;
+    --c5: #31748f;
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Rounded", "Segoe UI", sans-serif;
+    --font-head: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    --font-size: 13.5px;
+    --line-height: 1.54;
+    --radius: 14px;
+    --btn-radius: 10px;
+    --shadow: 0 10px 26px rgba(8, 6, 16, 0.34);
+    --box-pad: 15px;
+    --hd-pad: 10px 15px;
+    --gap: 14px;
+  }
   * { box-sizing: border-box; }
   html, body {
-    margin: 0; padding: 0;
-    background: var(--bg); color: var(--fg);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-    font-size: 12px; line-height: 1.45;
+    margin: 0; padding: 0; min-height: 100vh;
+    background-color: var(--bg);
+    background-image: var(--bg-image);
+    background-attachment: fixed;
+    color: var(--fg);
+    font-family: var(--font-ui);
+    font-size: var(--font-size); line-height: var(--line-height);
   }
-  .wrap { max-width: 1280px; margin: 0 auto; padding: 12px 14px 36px; display: flex; flex-direction: column; gap: 10px; transition: max-width 0.15s ease; }
+  code, pre, .mono { font-family: var(--font-mono); }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 12px 14px 56px; display: flex; flex-direction: column; gap: var(--gap); transition: max-width 0.15s ease; }
   .wrap.wide-vectors, .wrap.wide-logs { max-width: min(1760px, 98vw); }
-  .box { background: var(--panel); border: 1px solid var(--border); }
+  .box {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); box-shadow: var(--shadow);
+    backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
+    overflow: hidden;
+  }
   .box-hd {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--panel2);
+    padding: var(--hd-pad); border-bottom: 1px solid var(--border); background: var(--panel2);
   }
-  .box-title { color: var(--primary); font-weight: 700; letter-spacing: 0.02em; }
-  .box-body { padding: 10px; }
+  .box-title { color: var(--primary); font-family: var(--font-head); font-weight: 700; letter-spacing: 0.02em; }
+  [data-theme="editorial"] .box-title { font-size: 15px; letter-spacing: 0; }
+  [data-theme="modern"] .box-title, [data-theme="nordic"] .box-title, [data-theme="arctic"] .box-title, [data-theme="charcoal"] .box-title, [data-theme="atelier"] .box-title { font-size: 13.5px; letter-spacing: -0.01em; }
+  .box-body { padding: var(--box-pad); }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-  .grid { display: grid; gap: 10px; }
+  .grid { display: grid; gap: var(--gap); }
   .g-3 { grid-template-columns: repeat(12, minmax(0, 1fr)); }
   .col-5 { grid-column: span 5; }
   .col-4 { grid-column: span 4; }
@@ -875,35 +1176,45 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .err { color: var(--err); }
   .pri { color: var(--primary); }
   .bold { font-weight: 700; }
-  .tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 5px; }
   button, select, input {
-    font-family: inherit; font-size: 12px; color: var(--fg);
+    font-family: inherit; font-size: inherit; color: var(--fg);
     background: var(--panel2); border: 1px solid var(--border);
-    padding: 4px 8px; outline: none;
+    border-radius: var(--btn-radius);
+    padding: 4px 9px; outline: none;
+    transition: border-color 0.12s, background 0.12s, color 0.12s;
+  }
+  [data-theme="modern"] button, [data-theme="nordic"] button, [data-theme="arctic"] button, [data-theme="charcoal"] button, [data-theme="editorial"] button, [data-theme="atelier"] button {
+    padding: 5px 11px;
   }
   button { cursor: pointer; }
   button:hover { border-color: var(--primary); }
   button.active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 700; }
+  [data-theme="amber"] button.active { box-shadow: 0 0 12px rgba(245, 158, 11, 0.35); }
   input:focus, select:focus { border-color: var(--primary); }
-  .kv { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
+  .kv { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; }
   .kv + .kv { border-top: 1px dotted color-mix(in srgb, var(--border) 60%, transparent); }
   .kpi-strip {
     display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
     border: 1px solid var(--border); background: var(--panel);
+    border-radius: var(--radius); box-shadow: var(--shadow);
+    backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
+    overflow: hidden;
   }
   @media (max-width: 820px) { .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  .kpi { padding: 8px 10px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
-  .kpi-val { font-size: 18px; font-weight: 700; margin-top: 2px; }
+  .kpi { padding: 10px 12px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+  .kpi-val { font-size: 19px; font-weight: 700; margin-top: 2px; font-family: var(--font-head); }
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th, td { text-align: left; padding: 6px 9px; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { color: var(--muted); background: var(--panel2); font-weight: 600; white-space: nowrap; }
-  tr:hover td { background: var(--panel2); }
-  .tag { display: inline-block; padding: 0 5px; border: 1px solid var(--border); background: var(--panel2); }
+  tr:hover td { background: color-mix(in srgb, var(--panel2) 70%, transparent); }
+  .tag { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); background: var(--panel2); border-radius: var(--btn-radius); font-size: 11px; }
   .scroll-x { overflow-x: auto; }
   .hidden { display: none !important; }
   .loop-btn {
     width: 100%; text-align: left; display: flex; gap: 8px; align-items: flex-start;
     background: transparent; border: 1px solid transparent; padding: 5px 6px;
+    border-radius: calc(var(--radius) * 0.6);
   }
   .loop-btn:hover { background: var(--panel2); border-color: var(--border); }
   .loop-box { white-space: nowrap; flex-shrink: 0; font-weight: 700; }
@@ -919,20 +1230,36 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .btn-ok:hover { background: color-mix(in srgb, var(--ok) 22%, transparent); }
   .btn-warn { border-color: var(--warn); color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); font-weight: 700; }
   .btn-warn:hover { background: color-mix(in srgb, var(--warn) 22%, transparent); }
+  #loops-queue { padding: 8px; display: flex; flex-direction: column; gap: 5px; }
   .loop-q-row {
-    width: 100%; text-align: left; display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
-    padding: 8px 10px; background: transparent; border: none; border-bottom: 1px solid var(--border);
-    border-left: 2px solid transparent; cursor: pointer;
+    width: 100%; text-align: left; display: flex; justify-content: space-between; align-items: flex-start; gap: 10px;
+    padding: 10px 12px 10px 16px; background: transparent;
+    border: 1px solid transparent; border-bottom-color: color-mix(in srgb, var(--border) 65%, transparent);
+    border-radius: 0; position: relative; cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
   }
-  .loop-q-row:hover { background: var(--panel2); }
-  .loop-q-row.selected { background: var(--panel2); border-left-color: var(--primary); }
+  .loop-q-row:hover {
+    background: color-mix(in srgb, var(--panel2) 70%, transparent);
+    border-radius: min(10px, var(--radius));
+    border-color: color-mix(in srgb, var(--border) 80%, transparent);
+  }
+  .loop-q-row.selected {
+    background: color-mix(in srgb, var(--primary) 10%, var(--panel2));
+    border: 1px solid color-mix(in srgb, var(--primary) 34%, var(--border));
+    border-radius: min(10px, var(--radius));
+  }
+  .loop-q-row.selected::before {
+    content: ""; position: absolute; left: 5px; top: 9px; bottom: 9px; width: 3.5px;
+    border-radius: 999px; background: var(--primary);
+  }
+  .loop-q-chev { color: var(--primary); font-size: 16px; font-weight: 700; line-height: 1; padding-top: 2px; }
   .probe-card { padding: 6px 8px; border: 1px solid var(--border); background: var(--panel2); margin-bottom: 6px; }
   .diff-box { padding: 6px 8px; border: 1px solid var(--border); background: var(--panel2); overflow-x: auto; }
   .spark { font-size: 16px; letter-spacing: 3px; line-height: 1; }
   .kpi-click { cursor: pointer; }
   .kpi-click:hover { background: var(--panel2); }
   pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
-  .file-btn { width: 100%; text-align: left; display: flex; justify-content: space-between; gap: 6px; margin-bottom: 3px; }
+  .file-btn { width: 100%; text-align: left; display: flex; justify-content: space-between; gap: 6px; margin-bottom: 3px; border-radius: min(8px, var(--radius)); }
   .md-view h1 { font-size: 16px; color: var(--primary); margin: 0 0 8px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
   .md-view h2 { font-size: 13px; color: var(--ok); margin: 14px 0 6px; }
   .md-view h3 { font-size: 12px; color: var(--warn); margin: 10px 0 4px; }
@@ -1047,18 +1374,110 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .vec-inspector-pane { width: 100%; flex: none; min-width: 0; max-height: none; }
     #vec-canvas { height: 420px; }
   }
-  .toast { position: fixed; top: 12px; right: 14px; padding: 6px 10px; background: var(--panel); border: 1px solid var(--primary); color: var(--primary); z-index: 30; }
+  .toast {
+    position: fixed; bottom: 44px; right: 16px; padding: 8px 13px;
+    background: color-mix(in srgb, var(--bg) 92%, var(--panel));
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--primary); color: var(--primary);
+    border-radius: var(--btn-radius); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); z-index: 40;
+  }
+  [data-layout="zen"] .toast { bottom: 16px; }
+  .pill { border-radius: var(--btn-radius); }
+  .probe-card, .diff-box, .stage, .vec-nb-card, .vec-anchor-text, .log-file-pre { border-radius: calc(var(--radius) * 0.65); }
+
+  /* Sticky Top Live Preview Banner (never covers content or buttons) */
+  .preview-banner {
+    position: sticky; top: 0; left: 0; right: 0; width: 100%;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px;
+    padding: 8px 16px; z-index: 35;
+    background: color-mix(in srgb, var(--warn) 14%, var(--panel));
+    border-bottom: 2px solid var(--warn);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  }
+
+  /* Settings Page: Theme & Layout Galleries */
+  .theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+  .theme-card {
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--panel2); padding: 11px; display: flex; flex-direction: column; gap: 9px;
+    transition: border-color 0.14s, transform 0.14s;
+  }
+  .theme-card:hover { border-color: var(--primary); transform: translateY(-1px); }
+  .theme-card.is-saved { border-color: var(--ok); }
+  .theme-card.is-preview { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
+  .theme-swatch {
+    height: 82px; padding: 8px; display: flex; flex-direction: column; justify-content: space-between;
+    border: 1px solid rgba(128,128,128,0.28); overflow: hidden;
+  }
+  .swatch-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 7px; font-size: 10px; font-weight: 700; }
+  .swatch-pills { display: flex; gap: 4px; }
+  .swatch-pill { width: 14px; height: 6px; display: inline-block; }
+  .swatch-lines { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 6px; }
+  .swatch-panel { padding: 5px 7px; font-size: 9px; line-height: 1.3; }
+  .layout-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .layout-wire {
+    height: 64px; border: 1px solid var(--border); background: var(--bg);
+    padding: 5px; display: flex; gap: 5px; border-radius: calc(var(--radius) * 0.5);
+  }
+  .wire-bar { background: color-mix(in srgb, var(--primary) 32%, var(--panel2)); border: 1px solid var(--primary); border-radius: 2px; }
+  .wire-main { background: var(--panel); border: 1px dashed var(--border); border-radius: 2px; flex: 1; }
+
+  /* Layout: Wide Top Bar (Classic Bar + Full Width) */
+  [data-layout="wide-topbar"] .wrap { max-width: min(1760px, 98vw); }
+
+  /* Layout: Sidebar (App Shell) */
+  [data-layout="sidebar"] .wrap {
+    display: grid; grid-template-columns: 256px minmax(0, 1fr); align-items: start;
+    max-width: min(1760px, 98vw); gap: 14px;
+  }
+  [data-layout="sidebar"] #top-shell {
+    grid-column: 1; position: sticky; top: 12px;
+    min-height: calc(100vh - 58px); display: flex; flex-direction: column;
+  }
+  [data-layout="sidebar"] #top-shell .box-hd {
+    flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 14px;
+    border-bottom: none; background: var(--panel); flex: 1;
+    padding: 14px 12px;
+  }
+  [data-layout="sidebar"] #top-shell .brand-row { flex-direction: column; align-items: flex-start; gap: 5px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+  [data-layout="sidebar"] #brand-title { white-space: nowrap; font-size: 11.5px; letter-spacing: 0; }
+  [data-layout="sidebar"] #top-shell .tabs { flex-direction: column; width: 100%; gap: 4px; }
+  [data-layout="sidebar"] #top-shell .tabs button { width: 100%; text-align: left; padding: 7px 10px; }
+  [data-layout="sidebar"] #hdr-meta { font-size: 11px; line-height: 1.45; }
+  [data-layout="sidebar"] .wrap > section { grid-column: 2; }
+  [data-layout="sidebar"] .logs-layout { height: calc(100vh - 64px); }
+  @media (max-width: 980px) {
+    [data-layout="sidebar"] .wrap { display: flex; flex-direction: column; }
+    [data-layout="sidebar"] #top-shell { position: static; min-height: auto; }
+    [data-layout="sidebar"] #top-shell .tabs { flex-direction: row; flex-wrap: wrap; }
+    [data-layout="sidebar"] #top-shell .tabs button { width: auto; }
+  }
+
+  /* Layout: Zen (Compact Focus) */
+  [data-layout="zen"] .wrap { padding: 8px 12px 18px; gap: 8px; }
+  [data-layout="zen"] #hdr-meta { display: none; }
+  [data-layout="zen"] .footer-bar { display: none; }
+  [data-layout="zen"] .logs-layout { height: calc(100vh - 76px); }
+  [data-layout="zen"] #vec-canvas { height: clamp(490px, calc(100vh - 175px), 740px); }
 </style>
 </head>
 <body>
 <div id="toast" class="toast hidden"></div>
+<div id="preview-banner" class="preview-banner hidden">
+  <span id="preview-banner-text" class="warn bold">PREVIEWING</span>
+  <span class="muted">Poke around any tab — nothing is saved until you commit.</span>
+  <div class="row" style="gap:6px; margin-left:auto;">
+    <button id="preview-commit-btn" class="btn-ok" onclick="commitPreview()">✓ COMMIT &amp; SAVE</button>
+    <button id="preview-cancel-btn" onclick="cancelPreview()">✕ REVERT</button>
+  </div>
+</div>
 <div class="wrap">
 
-  <!-- TOP BTOP STATUS BAR -->
-  <div class="box">
+  <!-- TOP / SIDEBAR SHELL -->
+  <div class="box" id="top-shell">
     <div class="box-hd">
-      <div class="row">
-        <span class="box-title">┌─[ PERSONAL-MEMORY // btop ]</span>
+      <div class="row brand-row">
+        <span class="box-title" id="brand-title">┌─[ PERSONAL-MEMORY // btop ]</span>
         <span class="ok">● 127.0.0.1:__PORT__</span>
         <span id="hdr-meta" class="muted">loading...</span>
       </div>
@@ -1069,8 +1488,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <button id="t-vault" onclick="setTab('vault')">[4] VAULT</button>
         <button id="t-pipeline" onclick="setTab('pipeline')">[5] PIPELINE</button>
         <button id="t-logs" onclick="setTab('logs')">[6] LOGS &amp; SQL</button>
-        <button onclick="runBackfill()" title="Re-index Markdown into vectors.db">[r] BACKFILL</button>
-        <button onclick="toggleTheme()" title="Toggle dark/light theme">[t] THEME</button>
+        <button id="t-settings" onclick="setTab('settings')">[7] SETTINGS</button>
+        <button id="btn-backfill" onclick="runBackfill()" title="Re-index Markdown into vectors.db">[r] BACKFILL</button>
+        <button id="btn-theme-toggle" onclick="toggleTheme()" title="Toggle dark/light theme">[t] THEME</button>
       </div>
     </div>
   </div>
@@ -1303,10 +1723,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </section>
 
+  <!-- TAB 7: SETTINGS (THEMES & LAYOUTS) -->
+  <section id="view-settings" class="hidden grid" style="gap:12px;">
+    <div class="box">
+      <div class="box-hd">
+        <span class="box-title">├─[ APPEARANCE // THEMES (9 LOOKS) ]</span>
+        <span id="settings-saved-meta" class="muted">Saved to ~/.local/state/private-memory-vault/ui_prefs.json</span>
+      </div>
+      <div class="box-body" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="muted">Click <b>PREVIEW</b> on any theme to try it live across every tab (Console, Loops, Vector Space, Vault, Pipeline, Logs &amp; SQL) before committing. Saved themes persist on disk across refreshes and restarts.</div>
+        <div id="theme-gallery" class="theme-grid"></div>
+      </div>
+    </div>
+
+    <div class="box">
+      <div class="box-hd">
+        <span class="box-title">├─[ WORKSPACE_LAYOUT // NAVIGATION &amp; CHROME ]</span>
+        <span id="settings-layout-meta" class="muted">System-sticky layout preset</span>
+      </div>
+      <div class="box-body" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="muted">Try rearranging how navigation and chrome sit around your workspace — preview alongside any theme before committing.</div>
+        <div id="layout-gallery" class="layout-grid"></div>
+      </div>
+    </div>
+  </section>
+
 </div>
 
 <div class="footer-bar">
-  <span><b>[1-6]</b> TABS</span>
+  <span><b>[1-7]</b> TABS</span>
   <span><b>[/]</b> SEARCH</span>
   <span><b>[r]</b> BACKFILL</span>
   <span><b>[t]</b> THEME</span>
@@ -1317,6 +1762,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <script>
 const CSRF = "__CSRF_TOKEN__";
+let SAVED_PREFS = __UI_PREFS_JSON__;
+let PREVIEW_PREFS = null;
 let OVERVIEW = null;
 let LAST_SEARCH = null;
 let LOOPS_DATA = null;
@@ -1354,12 +1801,325 @@ async function api(url, opts = {}) {
   }
   const res = await fetch(url, Object.assign({}, opts, { headers }));
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  if (!res.ok) {
+    if (res.status === 403 && String(data.error || "").includes("CSRF")) {
+      throw new Error("Server restarted — refresh the page to sync your session token (your preview is preserved).");
+    }
+    throw new Error(data.error || ("HTTP " + res.status));
+  }
   return data;
 }
 
-const VALID_TABS = ["console", "loops", "vectors", "vault", "pipeline", "logs"];
+const VALID_TABS = ["console", "loops", "vectors", "vault", "pipeline", "logs", "settings"];
 let LOGS_MODE = "split";
+
+const THEME_CATALOG = [
+  {
+    id: "dark",
+    name: "btop Terminal",
+    vibe: "TERMINAL",
+    isTerminal: true,
+    desc: "Classic sharp monospace TUI with high-contrast slate panels, neon cyan accents, and ASCII box chrome.",
+    swatch: { bg: "#0b0e14", panel: "#111622", border: "#243047", pri: "#38bdf8", ok: "#34d399", fg: "#d7e0f0", rad: "0px", font: "monospace" },
+  },
+  {
+    id: "light",
+    name: "btop Daylight",
+    vibe: "TERMINAL",
+    isTerminal: true,
+    desc: "Crisp daylight monospace console with sharp technical borders and high-legibility slate ink.",
+    swatch: { bg: "#f3f5f8", panel: "#ffffff", border: "#cbd5e1", pri: "#0284c7", ok: "#059669", fg: "#0f172a", rad: "0px", font: "monospace" },
+  },
+  {
+    id: "modern",
+    name: "Modern Slate",
+    vibe: "MODERN SAAS",
+    isTerminal: false,
+    desc: "Sleek Linear-inspired product UI with geometric sans typography, rounded elevated cards, and indigo glow.",
+    swatch: { bg: "#0c0e14", panel: "#141722", border: "#2c3448", pri: "#818cf8", ok: "#34d399", fg: "#eef2ff", rad: "10px", font: "sans-serif" },
+  },
+  {
+    id: "editorial",
+    name: "Warm Paper & Ink",
+    vibe: "EDITORIAL",
+    isTerminal: false,
+    desc: "Calm literary daylight workspace with serif display headings, warm ivory paper, and terracotta & forest ink.",
+    swatch: { bg: "#f6f1e7", panel: "#fffdf8", border: "#dfd6c4", pri: "#b84a27", ok: "#256f49", fg: "#26201a", rad: "5px", font: "Georgia, serif" },
+  },
+  {
+    id: "nordic",
+    name: "Nordic Glass",
+    vibe: "FROSTED LIGHT",
+    isTerminal: false,
+    desc: "Airy Scandinavian daylight aesthetic with translucent frosted-glass cards, soft shadows, and pill buttons.",
+    swatch: { bg: "#e4eef7", panel: "#ffffff", border: "#b9cde0", pri: "#0284c7", ok: "#0d9488", fg: "#132238", rad: "14px", font: "sans-serif" },
+  },
+  {
+    id: "arctic",
+    name: "Arctic Midnight Glass",
+    vibe: "FROSTED DARK",
+    isTerminal: false,
+    desc: "Deep polar slate with glacial cyan pills, translucent frosted-glass cards, and cool aurora ambient glow.",
+    swatch: { bg: "#09101a", panel: "#162235", border: "#2b4263", pri: "#38bdf8", ok: "#2dd4bf", fg: "#e8f2fc", rad: "14px", font: "sans-serif" },
+  },
+  {
+    id: "charcoal",
+    name: "Smoked Charcoal Glass",
+    vibe: "FROSTED DARK",
+    isTerminal: false,
+    desc: "Pure neutral graphite glass with crisp cobalt pills, subtle specular edges, and native macOS Dark Mode clarity.",
+    swatch: { bg: "#111215", panel: "#20232a", border: "#353944", pri: "#60a5fa", ok: "#34d399", fg: "#f1f3f6", rad: "14px", font: "sans-serif" },
+  },
+  {
+    id: "amber",
+    name: "Amber Studio CRT",
+    vibe: "RETRO HARDWARE",
+    isTerminal: true,
+    desc: "Warm analog-synth hardware terminal with subtle scanline texture, beveled corners, and amber phosphor glow.",
+    swatch: { bg: "#0f0b06", panel: "#171109", border: "#4a3518", pri: "#f59e0b", ok: "#84cc16", fg: "#fce7b2", rad: "4px", font: "monospace" },
+  },
+  {
+    id: "atelier",
+    name: "Midnight Atelier",
+    vibe: "COZY DARK",
+    isTerminal: false,
+    desc: "Soft-contrast evening notebook workspace in deep plum-charcoal with velvet cards, rose-coral, and iris tones.",
+    swatch: { bg: "#16141f", panel: "#1f1c2b", border: "#39334d", pri: "#eb6f92", ok: "#9ccfd8", fg: "#e8e2f5", rad: "12px", font: "sans-serif" },
+  },
+];
+
+const LAYOUT_CATALOG = [
+  {
+    id: "topbar",
+    name: "Classic Top Bar",
+    badge: "DEFAULT",
+    desc: "Centered 1280px workspace with horizontal tabs on top (Vector Space and Logs auto-expand wide).",
+    wire: `<div class="layout-wire" style="flex-direction:column; padding:5px 16px;"><div class="wire-bar" style="height:12px;"></div><div class="wire-main"></div></div>`,
+  },
+  {
+    id: "wide-topbar",
+    name: "Wide Top Bar",
+    badge: "FULL WIDTH",
+    desc: "Classic horizontal top navigation bar paired with the full ultra-wide canvas (up to 1760px / 98vw) across every tab.",
+    wire: `<div class="layout-wire" style="flex-direction:column;"><div class="wire-bar" style="height:12px;"></div><div class="wire-main"></div></div>`,
+  },
+  {
+    id: "sidebar",
+    name: "App Shell (Left Rail)",
+    badge: "MODERN APP",
+    desc: "Fixed 236px left navigation sidebar with vertical tabs and live status, paired with a clean right workspace. Shines with Modern, Editorial, and Nordic themes.",
+    wire: `<div class="layout-wire"><div class="wire-bar" style="width:30%;"></div><div class="wire-main"></div></div>`,
+  },
+  {
+    id: "zen",
+    name: "Compact Focus",
+    badge: "MAX SPACE",
+    desc: "Slimmer top chrome and hides the bottom hotkey dock to reclaim extra vertical space on laptop screens.",
+    wire: `<div class="layout-wire" style="flex-direction:column; padding:3px; gap:3px;"><div class="wire-bar" style="height:8px;"></div><div class="wire-main"></div></div>`,
+  },
+];
+
+function getActivePrefs() {
+  return PREVIEW_PREFS ? { ...SAVED_PREFS, ...PREVIEW_PREFS } : { ...SAVED_PREFS };
+}
+
+function isTerminalTheme(themeId) {
+  const meta = THEME_CATALOG.find(t => t.id === themeId);
+  return meta ? meta.isTerminal : true;
+}
+
+function formatLoopsTabLabel(confirmCnt) {
+  const term = isTerminalTheme(getActivePrefs().theme);
+  if (term) return confirmCnt > 0 ? `[2] LOOPS (${confirmCnt}?)` : "[2] LOOPS";
+  return confirmCnt > 0 ? `Open Loops (${confirmCnt})` : "Open Loops";
+}
+
+function _cleanBoxTitle(tuiText) {
+  let s = String(tuiText || "");
+  if (s.includes("PERSONAL-MEMORY")) return "Personal Memory";
+  s = s.replace(/^[┌├└]─\[\s*/, "").replace(/\s*\]$/, "");
+  s = s.replace(/\s*\/\/.*$/, "");
+  s = s.replace(/_/g, " ").trim();
+  return s.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase());
+}
+
+function syncThemeChrome(themeId) {
+  const term = isTerminalTheme(themeId);
+  const tabLabels = {
+    "t-console": ["[1] CONSOLE", "Console"],
+    "t-vectors": ["[3] VECTOR SPACE", "Vector Space"],
+    "t-vault": ["[4] VAULT", "Memory Vault"],
+    "t-pipeline": ["[5] PIPELINE", "Pipeline"],
+    "t-logs": ["[6] LOGS & SQL", "Logs & SQL"],
+    "t-settings": ["[7] SETTINGS", "Settings"],
+    "btn-backfill": ["[r] BACKFILL", "Re-index"],
+    "btn-theme-toggle": ["[t] THEME", "Quick Dark/Light"],
+  };
+  for (const [id, [tLbl, cLbl]] of Object.entries(tabLabels)) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = term ? tLbl : cLbl;
+  }
+  const confirmCnt = (LOOPS_DATA && LOOPS_DATA.counts)
+    ? LOOPS_DATA.counts.needs_confirm
+    : ((OVERVIEW && OVERVIEW.open_loops_summary) ? OVERVIEW.open_loops_summary.needs_confirm : 0);
+  const loopsTab = document.getElementById("t-loops");
+  if (loopsTab) loopsTab.textContent = formatLoopsTabLabel(confirmCnt || 0);
+
+  document.querySelectorAll(".box-title").forEach(el => {
+    if (!el.dataset.tuiTitle) el.dataset.tuiTitle = el.textContent;
+    el.textContent = term ? el.dataset.tuiTitle : _cleanBoxTitle(el.dataset.tuiTitle);
+  });
+}
+
+function isPreviewDirty() {
+  if (!PREVIEW_PREFS) return false;
+  return PREVIEW_PREFS.theme !== SAVED_PREFS.theme || PREVIEW_PREFS.layout !== SAVED_PREFS.layout;
+}
+
+function renderPreviewBanner() {
+  const banner = document.getElementById("preview-banner");
+  if (!banner) return;
+  if (!isPreviewDirty()) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const eff = getActivePrefs();
+  const tMeta = THEME_CATALOG.find(t => t.id === eff.theme) || { name: eff.theme };
+  const lMeta = LAYOUT_CATALOG.find(l => l.id === eff.layout) || { name: eff.layout };
+  document.getElementById("preview-banner-text").textContent =
+    `👁 PREVIEWING: ${tMeta.name} · ${lMeta.name}`;
+  banner.classList.remove("hidden");
+}
+
+function applyVisualPrefs() {
+  const eff = getActivePrefs();
+  const root = document.documentElement;
+  root.setAttribute("data-theme", eff.theme);
+  root.setAttribute("data-layout", eff.layout);
+  syncThemeChrome(eff.theme);
+  renderPreviewBanner();
+  if (ACTIVE_TAB === "settings") renderSettingsPage();
+  if (VEC_DATA) requestAnimationFrame(() => drawVectorCanvas());
+}
+
+function previewTheme(themeId) {
+  const cur = getActivePrefs();
+  PREVIEW_PREFS = { theme: themeId, layout: cur.layout };
+  try { sessionStorage.setItem("pm_preview_prefs", JSON.stringify(PREVIEW_PREFS)); } catch {}
+  applyVisualPrefs();
+}
+
+function previewLayout(layoutId) {
+  const cur = getActivePrefs();
+  PREVIEW_PREFS = { theme: cur.theme, layout: layoutId };
+  try { sessionStorage.setItem("pm_preview_prefs", JSON.stringify(PREVIEW_PREFS)); } catch {}
+  applyVisualPrefs();
+}
+
+async function commitUiPrefs(nextPrefs) {
+  const target = {
+    theme: nextPrefs.theme || getActivePrefs().theme,
+    layout: nextPrefs.layout || getActivePrefs().layout,
+  };
+  try {
+    const saved = await api("/api/ui/prefs", { method: "POST", body: JSON.stringify(target) });
+    SAVED_PREFS = { theme: saved.theme, layout: saved.layout };
+    PREVIEW_PREFS = null;
+    try { sessionStorage.removeItem("pm_preview_prefs"); } catch {}
+    applyVisualPrefs();
+    const tMeta = THEME_CATALOG.find(t => t.id === SAVED_PREFS.theme) || { name: SAVED_PREFS.theme };
+    const lMeta = LAYOUT_CATALOG.find(l => l.id === SAVED_PREFS.layout) || { name: SAVED_PREFS.layout };
+    toast(`Saved appearance: ${tMeta.name} · ${lMeta.name}`);
+  } catch (e) {
+    toast("Save failed: " + e.message);
+  }
+}
+
+async function commitPreview() {
+  await commitUiPrefs(getActivePrefs());
+}
+
+function cancelPreview() {
+  PREVIEW_PREFS = null;
+  try { sessionStorage.removeItem("pm_preview_prefs"); } catch {}
+  applyVisualPrefs();
+  toast("Reverted to saved appearance");
+}
+
+function renderSettingsPage() {
+  const eff = getActivePrefs();
+  const tBox = document.getElementById("theme-gallery");
+  const lBox = document.getElementById("layout-gallery");
+  if (!tBox || !lBox) return;
+
+  const tMetaSaved = THEME_CATALOG.find(t => t.id === SAVED_PREFS.theme) || { name: SAVED_PREFS.theme };
+  const lMetaSaved = LAYOUT_CATALOG.find(l => l.id === SAVED_PREFS.layout) || { name: SAVED_PREFS.layout };
+  const sm = document.getElementById("settings-saved-meta");
+  if (sm) sm.textContent = `Saved: ${tMetaSaved.name} · ${lMetaSaved.name}`;
+
+  tBox.innerHTML = THEME_CATALOG.map(t => {
+    const isSaved = SAVED_PREFS.theme === t.id;
+    const isPreview = isPreviewDirty() && eff.theme === t.id && !isSaved;
+    const s = t.swatch;
+    return `
+      <div class="theme-card ${isSaved ? 'is-saved' : ''} ${isPreview ? 'is-preview' : ''}" data-theme-card="${t.id}">
+        <div class="theme-swatch" style="background:${s.bg}; border-color:${s.border}; border-radius:${s.rad}; font-family:${s.font}; color:${s.fg};">
+          <div class="swatch-bar" style="background:${s.panel}; border:1px solid ${s.border}; border-radius:${s.rad}; color:${s.pri};">
+            <span>${t.isTerminal ? '┌─[ MEMORY ]' : 'Personal Memory'}</span>
+            <div class="swatch-pills">
+              <span class="swatch-pill" style="background:${s.pri}; border-radius:${s.rad};"></span>
+              <span class="swatch-pill" style="background:${s.ok}; border-radius:${s.rad};"></span>
+            </div>
+          </div>
+          <div class="swatch-lines">
+            <div class="swatch-panel" style="background:${s.panel}; border:1px solid ${s.border}; border-radius:${s.rad};">
+              <div style="color:${s.pri}; font-weight:700;">41 atoms</div>
+              <div style="opacity:0.7;">SQLite WAL · 768D</div>
+            </div>
+            <div class="swatch-panel" style="background:${s.panel}; border:1px solid ${s.border}; border-radius:${s.rad};">
+              <div style="color:${s.ok}; font-weight:700;">● PASS</div>
+              <div style="opacity:0.7;">2 loops</div>
+            </div>
+          </div>
+        </div>
+        <div class="row" style="justify-content:space-between; gap:6px;">
+          <div class="row" style="gap:6px;">
+            <span class="bold">${esc(t.name)}</span>
+            <span class="tag">${esc(t.vibe)}</span>
+          </div>
+          ${isPreview ? '<span class="pill pill-warn">PREVIEWING</span>' : (isSaved ? '<span class="pill pill-ok">SAVED</span>' : '')}
+        </div>
+        <div class="muted" style="flex:1;">${esc(t.desc)}</div>
+        <div class="row" style="gap:6px;">
+          <button onclick="previewTheme('${t.id}')" class="${eff.theme === t.id ? 'active' : ''}">PREVIEW</button>
+          <button onclick="commitUiPrefs({theme:'${t.id}', layout:'${eff.layout}'})" class="${isSaved ? '' : 'btn-ok'}">${isSaved ? 'CURRENTLY SAVED' : 'APPLY & SAVE'}</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  lBox.innerHTML = LAYOUT_CATALOG.map(l => {
+    const isSaved = SAVED_PREFS.layout === l.id;
+    const isPreview = isPreviewDirty() && eff.layout === l.id && !isSaved;
+    return `
+      <div class="theme-card ${isSaved ? 'is-saved' : ''} ${isPreview ? 'is-preview' : ''}" data-layout-card="${l.id}">
+        ${l.wire}
+        <div class="row" style="justify-content:space-between; gap:6px;">
+          <div class="row" style="gap:6px;">
+            <span class="bold">${esc(l.name)}</span>
+            <span class="tag">${esc(l.badge)}</span>
+          </div>
+          ${isPreview ? '<span class="pill pill-warn">PREVIEWING</span>' : (isSaved ? '<span class="pill pill-ok">SAVED</span>' : '')}
+        </div>
+        <div class="muted" style="flex:1;">${esc(l.desc)}</div>
+        <div class="row" style="gap:6px;">
+          <button onclick="previewLayout('${l.id}')" class="${eff.layout === l.id ? 'active' : ''}">PREVIEW</button>
+          <button onclick="commitUiPrefs({theme:'${eff.theme}', layout:'${l.id}'})" class="${isSaved ? '' : 'btn-ok'}">${isSaved ? 'CURRENTLY SAVED' : 'APPLY & SAVE'}</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
 
 function setTab(name, opts = {}) {
   if (!VALID_TABS.includes(name)) name = "console";
@@ -1396,13 +2156,19 @@ function setTab(name, opts = {}) {
   if (name === "vault" && !VAULT_FILES.length) loadVaultFiles();
   if (name === "logs") { loadSqlTable(); loadLogs(); }
   if (name === "pipeline") renderPipeline();
+  if (name === "settings") renderSettingsPage();
 }
 
 function toggleTheme() {
-  const root = document.documentElement;
-  const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
-  root.setAttribute("data-theme", next);
-  if (VEC_DATA) drawVectorCanvas();
+  const cur = document.documentElement.getAttribute("data-theme") || "dark";
+  const next = cur === "light" ? "dark" : "light";
+  if (isPreviewDirty()) {
+    previewTheme(next);
+  } else {
+    SAVED_PREFS.theme = next;
+    applyVisualPrefs();
+    api("/api/ui/prefs", { method: "POST", body: JSON.stringify(SAVED_PREFS) }).catch(() => {});
+  }
 }
 
 function asciiBar(ratio, width = 18) {
@@ -1425,7 +2191,7 @@ async function loadOverview() {
   const openLoopCnt = OVERVIEW.open_loops_open ?? 0;
   const autoCnt = lc.auto_closed ?? 0;
   const confirmCnt = lc.needs_confirm ?? 0;
-  document.getElementById("t-loops").textContent = confirmCnt > 0 ? `[2] LOOPS (${confirmCnt}?)` : "[2] LOOPS";
+  document.getElementById("t-loops").textContent = formatLoopsTabLabel(confirmCnt);
 
   document.getElementById("kpi-strip").innerHTML = `
     <div class="kpi"><div class="muted">ACTIVE_ATOMS</div><div class="kpi-val">${s.active_memories}</div></div>
@@ -1546,7 +2312,7 @@ async function loadLoopsDashboard() {
   const lastSw = sched.last_sweep;
 
   // Update tab badge & Console compact summary strip
-  document.getElementById("t-loops").textContent = c.needs_confirm > 0 ? `[2] LOOPS (${c.needs_confirm}?)` : "[2] LOOPS";
+  document.getElementById("t-loops").textContent = formatLoopsTabLabel(c.needs_confirm);
   document.getElementById("loops-meta").textContent =
     lastSw ? `last sweep ${lastSw.ran_at_fmt} (${lastSw.trigger})` : "no sweep recorded yet";
 
@@ -1649,7 +2415,7 @@ function renderLoopsQueueAndInspector() {
           </div>
           <div class="${isClosed ? 'done' : ''}">${inlineMd(item.text)}</div>
         </div>
-        <span class="muted">${isSel ? "▶" : " "}</span>
+        <span class="loop-q-chev">${isSel ? "›" : ""}</span>
       </button>
     `;
   }).join("") || '<div class="box-body muted">No loops match this filter.</div>';
@@ -2362,6 +3128,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "4") setTab("vault");
   else if (e.key === "5") setTab("pipeline");
   else if (e.key === "6") setTab("logs");
+  else if (e.key === "7") setTab("settings");
   else if (e.key === "/") { e.preventDefault(); setTab("console"); document.getElementById("search-q").focus(); }
   else if (e.key === "r") runBackfill();
   else if (e.key === "t") toggleTheme();
@@ -2420,6 +3187,14 @@ document.addEventListener("keydown", (e) => {
 
 // Boot
 (async function init() {
+  try {
+    const rawPrev = sessionStorage.getItem("pm_preview_prefs");
+    if (rawPrev) {
+      const parsed = JSON.parse(rawPrev);
+      if (parsed && parsed.theme && parsed.layout) PREVIEW_PREFS = parsed;
+    }
+  } catch {}
+  applyVisualPrefs();
   await loadOverview();
   const params = new URLSearchParams(window.location.search);
   const q = params.get("q");
@@ -2577,6 +3352,8 @@ def make_handler(csrf_token: str, port: int) -> type[BaseHTTPRequestHandler]:
                     self._send_json(loop_evaluator.get_loops_dashboard(status_filter=status_f))
                 elif parsed.path == "/api/logs":
                     self._send_json(read_logs())
+                elif parsed.path == "/api/ui/prefs":
+                    self._send_json(load_ui_prefs())
                 else:
                     self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
             except PermissionError as exc:
@@ -2622,6 +3399,10 @@ def make_handler(csrf_token: str, port: int) -> type[BaseHTTPRequestHandler]:
                 elif parsed.path == "/api/backfill":
                     _PCA_CACHE.clear()
                     self._send_json(memory_store.backfill_from_memory_dir())
+                elif parsed.path == "/api/ui/prefs":
+                    theme_val = body.get("theme")
+                    layout_val = body.get("layout")
+                    self._send_json(save_ui_prefs(theme=theme_val, layout=layout_val))
                 else:
                     self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
             except (KeyError, ValueError) as exc:

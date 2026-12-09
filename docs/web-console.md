@@ -26,7 +26,7 @@ To run the web console automatically in the background instead of on-demand, con
 
 | Shortcut | Action |
 | --- | --- |
-| `1` – `6` | Switch between `[1] CONSOLE`, `[2] LOOPS`, `[3] VECTOR SPACE`, `[4] VAULT`, `[5] PIPELINE`, `[6] LOGS & SQL` |
+| `1` – `7` | Switch between `[1] CONSOLE`, `[2] LOOPS`, `[3] VECTOR SPACE`, `[4] VAULT`, `[5] PIPELINE`, `[6] LOGS & SQL`, `[7] SETTINGS` |
 | `/` | Jump to Console and focus the hybrid search input |
 | `r` | Trigger an on-demand Tier-3 Markdown backfill |
 | `t` | Toggle dark / light TUI theme |
@@ -45,7 +45,7 @@ You can also deep-link directly to any tab or search query:
 
 - **Loopback only**: hardcoded `127.0.0.1` bind — never listens on LAN or `0.0.0.0`.
 - **Strict `Host` header check**: rejects non-loopback `Host` headers to prevent DNS rebinding.
-- **Per-session CSRF token**: required on all mutating `POST` endpoints (`/api/open-loops/toggle`, `/api/backfill`, `/api/loops/sweep`, `/api/loops/resolve`, `/api/loops/review-session`).
+- **Per-session CSRF token**: required on all mutating `POST` endpoints (`/api/open-loops/toggle`, `/api/backfill`, `/api/loops/sweep`, `/api/loops/resolve`, `/api/loops/review-session`, `/api/ui/prefs`).
 - **Vault-relative path validation**: blocks path traversal (`..`) and `.git/` reads in the Vault browser.
 
 ---
@@ -92,3 +92,9 @@ Shows the live status of all 5 pipeline stages (Tier 1 `AGENTS.md` → Tier 2 Ma
 Full-viewport workspace with a draggable vertical splitter and `SPLIT` / `SQL FULL` / `LOGS FULL` view toggles to inspect active or archived rows directly from `vectors.db` (`memories` table with sticky headers, merge counts, access counts, topics, and timestamps) alongside live tails of daemon logs from `~/.local/state/private-memory-vault/logs/`. Tab selection and Logs view mode persist automatically across page reloads.
 
 ![SQLite table and daemon logs](screenshots/web-logs.png)
+
+### `[7] SETTINGS` — Themes, Layouts & Live Preview
+
+Customize the console's look and feel with **9 distinct themes** (`btop Terminal`, `btop Daylight`, `Modern Slate`, `Warm Paper & Ink`, `Nordic Glass`, `Arctic Midnight Glass`, `Smoked Charcoal Glass`, `Amber Studio CRT`, and `Midnight Atelier`) and **4 workspace layouts** (`Classic Top Bar`, `Wide Top Bar`, `App Shell (Left Rail)`, and `Compact Focus`):
+- Click **PREVIEW** on any theme or layout to activate a sticky top preview banner (`COMMIT & SAVE` / `REVERT`) and explore every tab before committing.
+- Saved preferences persist system-wide in `~/.local/state/private-memory-vault/ui_prefs.json` (`0600`) and are injected server-side into HTML so reloads never flicker.
