@@ -32,6 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import loop_evaluator  # noqa: E402
 import memory_config  # noqa: E402
 import transcript_sources  # noqa: E402
 
@@ -579,9 +580,11 @@ def _build_consolidation_prompt(paths: memory_config.MemoryPaths, payload: str) 
         "(## YYYY-MM-DD), keeping headings sorted reverse-chronologically (newest date at the top) — do NOT stamp "
         "historical sessions with today's date. Keep bullets concise and tool-agnostic (mention the project name when "
         "helpful, without cluttering bullets with which AI tool was used).\n"
-        f"3. Always review existing items in {paths.memory_dir}/open-loops.md: if a session completed, superseded, or "
-        f"canceled an open loop, remove it from {paths.memory_dir}/open-loops.md (or update it in place) and log the "
-        f"outcome in {paths.memory_dir}/log.md under that session's date. "
+        f"3. Always review existing items in {paths.memory_dir}/open-loops.md: if a session definitively completed an "
+        f"open loop, check it off in place (`- [ ]` -> `- [x]`) rather than deleting the line so completed wins remain "
+        f"visible and undoable, and log the outcome in {paths.memory_dir}/log.md under that session's date. "
+        f"If completion is ambiguous, leave it `- [ ]` and log the signal in {paths.memory_dir}/log.md so the open-loop "
+        f"evaluator can surface it for confirmation. "
         f"Only edit {paths.vault_dir}/AGENTS.md if a major preference or system-level rule changed.\n"
         "4. Only edit Markdown files inside the vault. Do NOT run shell commands — vector backfill and Git sync "
         "run automatically after you finish.\n\n"
@@ -744,6 +747,19 @@ def _markdown_watcher_loop(stop_event: threading.Event) -> None:
             _git_sync_memory()
 
 
+def run_open_loop_sweep(*, trigger: str = "scheduled") -> dict[str, Any]:
+    try:
+        res = loop_evaluator.run_sweep(trigger=trigger, dry_run=False)
+        log(
+            f"open-loop sweep ({trigger}): evaluated={res['evaluated']} "
+            f"auto_closed={res['auto_closed_count']} suggested={res['suggested_count']}"
+        )
+        return res
+    except Exception as exc:
+        log(f"open-loop sweep exception: {exc}")
+        return {"status": "error", "error": str(exc)}
+
+
 def run_daemon() -> None:
     _paths(require_marker=True)
     stop_event = threading.Event()
@@ -758,6 +774,7 @@ def run_daemon() -> None:
         while True:
             result = run_consolidation_sweep(dry_run=False)
             log(f"sweep result: {json.dumps(result)}")
+            run_open_loop_sweep(trigger="scheduled")
             if stop_event.wait(SWEEP_INTERVAL_SECONDS):
                 break
     except KeyboardInterrupt:
@@ -834,6 +851,8 @@ def main() -> None:
             run_post_backfill=False,
         )
         run_backfill()
+        loop_res = run_open_loop_sweep(trigger="scheduled")
+        res["loop_sweep"] = loop_res
         _git_sync_memory()
         print(json.dumps(res, indent=2))
     elif args.daemon:

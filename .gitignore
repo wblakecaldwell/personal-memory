@@ -13,3 +13,8 @@ __pycache__/
 .env*
 .watermark.json
 /memory/
+
+# Optional Playwright browser E2E test artifacts
+tests/e2e/node_modules/
+tests/e2e/playwright-report/
+tests/e2e/test-results/

@@ -69,7 +69,20 @@ class MemoryMcpTestCase(unittest.TestCase):
         list_resp = memory_mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         assert list_resp is not None
         tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-        self.assertEqual(tool_names, ["memory_search", "memory_add", "memory_condense", "memory_stats"])
+        self.assertEqual(
+            tool_names,
+            [
+                "memory_search",
+                "memory_add",
+                "memory_condense",
+                "memory_stats",
+                "loops_list",
+                "loops_resolve",
+                "loops_suggest_close",
+                "loops_split",
+                "loops_evaluate",
+            ],
+        )
 
         add_resp = memory_mcp.handle_request(
             {
@@ -260,8 +273,9 @@ class InitVaultAndHygieneTestCase(unittest.TestCase):
 
         # Scan all source/doc/template files for hardcoded personal macOS/Linux user paths
         home_path_re = re.compile(r"/(?:Users|home)/(?!user\b)[A-Za-z0-9._-]+/")
+        ignored_dirs = {".git", "__pycache__", "node_modules", "playwright-report", "test-results"}
         for path in ENGINE_ROOT.rglob("*"):
-            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+            if not path.is_file() or any(part in ignored_dirs for part in path.parts):
                 continue
             if path.resolve() == Path(__file__).resolve():
                 continue

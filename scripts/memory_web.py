@@ -45,6 +45,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import loop_evaluator  # noqa: E402
 import memory_config  # noqa: E402
 import memory_store  # noqa: E402
 import transcript_sources  # noqa: E402
@@ -227,12 +228,14 @@ def build_overview(port: int) -> dict[str, Any]:
 
     open_loops = parse_open_loops(paths)
     open_count = sum(1 for item in open_loops if not item["done"])
+    loops_dash = loop_evaluator.get_loops_dashboard(paths=paths)
 
     wm_info = _read_watermark(paths.watermark_path)
     return {
         "stats": stats,
         "open_loops_open": open_count,
         "open_loops_total": len(open_loops),
+        "loops_counts": loops_dash["counts"],
         "db_meta": {
             "journal_mode": str(journal_mode).upper(),
             "page_count": int(page_count),
@@ -906,6 +909,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .loop-text { flex: 1; min-width: 0; }
   .loop-text code { background: var(--panel2); border: 1px solid var(--border); padding: 0 4px; }
   .done { text-decoration: line-through; color: var(--muted); }
+  .pill { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); background: var(--panel2); font-size: 11px; font-weight: 700; white-space: nowrap; }
+  .pill-ok { border-color: var(--ok); color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+  .pill-warn { border-color: var(--warn); color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+  .pill-pri { border-color: var(--primary); color: var(--primary); background: color-mix(in srgb, var(--primary) 12%, transparent); }
+  .pill-muted { border-color: var(--border); color: var(--muted); }
+  .btn-ok { border-color: var(--ok); color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); font-weight: 700; }
+  .btn-ok:hover { background: color-mix(in srgb, var(--ok) 22%, transparent); }
+  .btn-warn { border-color: var(--warn); color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); font-weight: 700; }
+  .btn-warn:hover { background: color-mix(in srgb, var(--warn) 22%, transparent); }
+  .loop-q-row {
+    width: 100%; text-align: left; display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
+    padding: 8px 10px; background: transparent; border: none; border-bottom: 1px solid var(--border);
+    border-left: 2px solid transparent; cursor: pointer;
+  }
+  .loop-q-row:hover { background: var(--panel2); }
+  .loop-q-row.selected { background: var(--panel2); border-left-color: var(--primary); }
+  .probe-card { padding: 6px 8px; border: 1px solid var(--border); background: var(--panel2); margin-bottom: 6px; }
+  .diff-box { padding: 6px 8px; border: 1px solid var(--border); background: var(--panel2); overflow-x: auto; }
+  .spark { font-size: 16px; letter-spacing: 3px; line-height: 1; }
+  .kpi-click { cursor: pointer; }
+  .kpi-click:hover { background: var(--panel2); }
   pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
   .file-btn { width: 100%; text-align: left; display: flex; justify-content: space-between; gap: 6px; margin-bottom: 3px; }
   .md-view h1 { font-size: 16px; color: var(--primary); margin: 0 0 8px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
@@ -940,10 +964,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
       <div class="tabs">
         <button id="t-console" class="active" onclick="setTab('console')">[1] CONSOLE</button>
-        <button id="t-vectors" onclick="setTab('vectors')">[2] VECTOR SPACE</button>
-        <button id="t-vault" onclick="setTab('vault')">[3] VAULT</button>
-        <button id="t-pipeline" onclick="setTab('pipeline')">[4] PIPELINE</button>
-        <button id="t-logs" onclick="setTab('logs')">[5] LOGS &amp; SQL</button>
+        <button id="t-loops" onclick="setTab('loops')">[2] LOOPS</button>
+        <button id="t-vectors" onclick="setTab('vectors')">[3] VECTOR SPACE</button>
+        <button id="t-vault" onclick="setTab('vault')">[4] VAULT</button>
+        <button id="t-pipeline" onclick="setTab('pipeline')">[5] PIPELINE</button>
+        <button id="t-logs" onclick="setTab('logs')">[6] LOGS &amp; SQL</button>
         <button onclick="runBackfill()" title="Re-index Markdown into vectors.db">[r] BACKFILL</button>
         <button onclick="toggleTheme()" title="Toggle dark/light theme">[t] THEME</button>
       </div>
@@ -991,13 +1016,64 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- OPEN LOOPS -->
+    <!-- OPEN LOOPS COMPACT SUMMARY STRIP -->
     <div class="box">
       <div class="box-hd">
         <span class="box-title">├─[ OPEN_LOOPS // memory/open-loops.md ]</span>
-        <span id="loops-meta" class="muted">click to toggle [ ] / [x]</span>
+        <div class="row">
+          <span id="loops-meta" class="muted">loading...</span>
+          <button id="console-sweep-btn" onclick="runLoopSweep()">▶ SWEEP</button>
+          <button id="console-open-loops-btn" class="active" onclick="setTab('loops')">OPEN [2] LOOPS →</button>
+        </div>
       </div>
-      <div class="box-body" id="loops-list"></div>
+      <div class="box-body" id="loops-summary-strip"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: LOOPS COMMAND CENTER (Concept B) -->
+  <section id="view-loops" class="hidden grid" style="gap:10px;">
+    <div class="grid g-3">
+      <div class="box col-7">
+        <div class="box-hd">
+          <span class="box-title" id="loops-sched-title">├─[ SCHEDULED_EVALUATOR // every 4h ]</span>
+          <div class="row">
+            <span class="ok">● ARMED</span>
+            <button id="btn-run-sweep" class="active" onclick="runLoopSweep()">▶ RUN SWEEP</button>
+            <button id="btn-ai-review" onclick="startAiReview()">✦ START AI REVIEW</button>
+          </div>
+        </div>
+        <div class="box-body">
+          <div class="grid" style="grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;" id="loops-sched-metrics"></div>
+        </div>
+      </div>
+
+      <div class="box col-5">
+        <div class="box-hd">
+          <span class="box-title">├─[ CLOSURE_VELOCITY // 7D ]</span>
+          <span id="loops-vel-total" class="ok bold">0 CLOSED</span>
+        </div>
+        <div class="box-body" id="loops-velocity-panel"></div>
+      </div>
+    </div>
+
+    <div class="grid g-3">
+      <div class="box col-7">
+        <div class="box-hd">
+          <span class="box-title">├─[ LOOP_QUEUE ]</span>
+          <div class="tabs" id="loops-filter-bar"></div>
+        </div>
+        <div id="loops-queue"></div>
+      </div>
+
+      <div class="box col-5">
+        <div class="box-hd">
+          <span class="box-title">├─[ VERIFICATION_EVIDENCE ]</span>
+          <span id="loops-sel-id" class="muted">—</span>
+        </div>
+        <div class="box-body" id="loops-inspector">
+          <div class="muted">Select an Open Loop to inspect probe traces, confidence, and Markdown diff.</div>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -1107,10 +1183,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </div>
 
 <div class="footer-bar">
-  <span><b>[1-5]</b> TABS</span>
+  <span><b>[1-6]</b> TABS</span>
   <span><b>[/]</b> SEARCH</span>
   <span><b>[r]</b> BACKFILL</span>
   <span><b>[t]</b> THEME</span>
+  <span><b>[y/n/s/u]</b> LOOP TRIAGE</span>
   <span id="footer-vault" class="muted"></span>
   <span class="pri" style="margin-left:auto;">└─[ ZERO-DEP STDLIB · 127.0.0.1 ONLY ]─┘</span>
 </div>
@@ -1119,6 +1196,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 const CSRF = "__CSRF_TOKEN__";
 let OVERVIEW = null;
 let LAST_SEARCH = null;
+let LOOPS_DATA = null;
+let LOOPS_FILTER = "all";
+let LOOPS_SELECTED_ID = null;
+let ACTIVE_TAB = "console";
 let VEC_DATA = null;
 let VEC_SELECTED = null;
 let VEC_NEIGHBORS = null;
@@ -1151,10 +1232,12 @@ async function api(url, opts = {}) {
 }
 
 function setTab(name) {
-  ["console","vectors","vault","pipeline","logs"].forEach(t => {
+  ACTIVE_TAB = name;
+  ["console","loops","vectors","vault","pipeline","logs"].forEach(t => {
     document.getElementById("view-" + t).classList.toggle("hidden", t !== name);
     document.getElementById("t-" + t).classList.toggle("active", t === name);
   });
+  if (name === "loops") loadLoopsDashboard();
   if (name === "vectors") {
     if (!VEC_DATA) loadVectorSpace();
     else requestAnimationFrame(drawVectorCanvas);
@@ -1187,11 +1270,24 @@ async function loadOverview() {
     `PID:${OVERVIEW.server.pid} · SQLITE:${db.journal_mode} · ${s.backend.toUpperCase()}:${s.embed_model} (${db.embedding_dim}d) · HEAD:${g.head || "none"}`;
   document.getElementById("footer-vault").textContent = OVERVIEW.paths.vault_dir;
 
+  const lc = OVERVIEW.loops_counts || {};
+  const openLoopCnt = OVERVIEW.open_loops_open ?? 0;
+  const autoCnt = lc.auto_closed ?? 0;
+  const confirmCnt = lc.needs_confirm ?? 0;
+  document.getElementById("t-loops").textContent = confirmCnt > 0 ? `[2] LOOPS (${confirmCnt}?)` : "[2] LOOPS";
+
   document.getElementById("kpi-strip").innerHTML = `
     <div class="kpi"><div class="muted">ACTIVE_ATOMS</div><div class="kpi-val">${s.active_memories}</div></div>
     <div class="kpi"><div class="muted">ARCHIVED</div><div class="kpi-val muted">${s.archived_memories}</div></div>
     <div class="kpi"><div class="muted">VECTORS_DB</div><div class="kpi-val">${s.db_size_kb} KB</div></div>
-    <div class="kpi"><div class="muted">OPEN_LOOPS</div><div class="kpi-val ${OVERVIEW.open_loops_open ? 'warn' : 'ok'}">${OVERVIEW.open_loops_open}</div></div>
+    <div class="kpi kpi-click" id="kpi-open-loops" onclick="setTab('loops')" title="Open [2] LOOPS Command Center">
+      <div class="muted">OPEN_LOOPS</div>
+      <div class="kpi-val ${openLoopCnt ? 'warn' : 'ok'}" style="display:flex; align-items:baseline; gap:6px; flex-wrap:wrap;">
+        <span>${openLoopCnt}</span>
+        ${autoCnt ? `<span class="pill pill-ok">✓${autoCnt}</span>` : ""}
+        ${confirmCnt ? `<span class="pill pill-warn">?${confirmCnt}</span>` : ""}
+      </div>
+    </div>
     <div class="kpi"><div class="muted">EMBED_DIM</div><div class="kpi-val">${db.embedding_dim || "—"}</div></div>
     <div class="kpi"><div class="muted">GIT_SYNC</div><div class="kpi-val ${g.remote ? 'ok' : 'muted'}">${g.remote ? 'SSH' : 'LOCAL'}</div></div>
   `;
@@ -1272,27 +1368,248 @@ async function runSearch() {
   }
 }
 
-async function loadOpenLoops() {
-  const data = await api("/api/open-loops");
-  const items = data.items || [];
-  const openCnt = items.filter(i => !i.done).length;
-  document.getElementById("loops-meta").textContent = `${openCnt} open / ${items.length} total · click to toggle`;
-  document.getElementById("loops-list").innerHTML = items.map(i => `
-    <button class="loop-btn ${i.done ? 'done' : ''}" onclick='toggleLoop(${i.line}, ${JSON.stringify(i.text)})'>
-      <span class="loop-box ${i.done ? 'ok' : 'warn'}">${i.done ? '[x]' : '[ ]'}</span>
-      <span class="loop-text">${inlineMd(i.text)}</span>
-    </button>
-  `).join("") || '<div class="muted">No checkbox items found in memory/open-loops.md.</div>';
+function fmtDurationShort(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return `${String(h).padStart(2, "0")}h ${String(m).padStart(2, "0")}m`;
 }
 
-async function toggleLoop(line, text) {
+function renderSparkline(values) {
+  const glyphs = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+  const maxV = Math.max(1, ...values);
+  return values.map(v => glyphs[Math.min(glyphs.length - 1, Math.round((v / maxV) * (glyphs.length - 1)))]).join("");
+}
+
+function renderProbeBadge(st) {
+  if (st === "PASS") return '<span class="ok bold">[PASS]</span>';
+  if (st === "LIKELY") return '<span class="warn bold">[LIKELY]</span>';
+  if (st === "INFO") return '<span class="pri bold">[INFO]</span>';
+  return `<span class="muted">[${esc(st)}]</span>`;
+}
+
+async function loadLoopsDashboard() {
+  LOOPS_DATA = await api("/api/loops");
+  const c = LOOPS_DATA.counts || {};
+  const sched = LOOPS_DATA.scheduler || {};
+  const lastSw = sched.last_sweep;
+
+  // Update tab badge & Console compact summary strip
+  document.getElementById("t-loops").textContent = c.needs_confirm > 0 ? `[2] LOOPS (${c.needs_confirm}?)` : "[2] LOOPS";
+  document.getElementById("loops-meta").textContent =
+    lastSw ? `last sweep ${lastSw.ran_at_fmt} (${lastSw.trigger})` : "no sweep recorded yet";
+
+  document.getElementById("loops-summary-strip").innerHTML = `
+    <div class="row" style="justify-content:space-between;">
+      <div class="row" style="gap:12px;">
+        <span class="pill pill-ok">✓ ${c.auto_closed || 0} AUTO-CLOSED (7D)</span>
+        <span class="pill ${c.needs_confirm ? 'pill-warn' : 'pill-ok'}">? ${c.needs_confirm || 0} NEED CONFIRMATION</span>
+        <span class="pill pill-pri">[ ] ${c.open || 0} OPEN</span>
+        <span class="pill pill-muted">[x] ${c.done || 0} DONE</span>
+      </div>
+      <span class="muted">Use [2] LOOPS for full probe traces, diffs &amp; keyboard triage [y/n/s/u]</span>
+    </div>
+  `;
+
+  // Tab 2 Telemetry Ribbon
+  document.getElementById("loops-sched-title").textContent =
+    `├─[ SCHEDULED_EVALUATOR // ${sched.cron_label || "every 4h"} ]`;
+  document.getElementById("loops-sched-metrics").innerHTML = `
+    <div><div class="muted">LAST_SWEEP</div><div class="bold" style="margin-top:2px;">${lastSw ? esc(lastSw.ran_at_fmt) : "never"}</div></div>
+    <div><div class="muted">NEXT_RUN</div><div class="pri bold" style="margin-top:2px;">${fmtDurationShort(sched.next_sweep_sec)}</div></div>
+    <div><div class="muted">AUTO_CLOSED</div><div class="ok bold" style="margin-top:2px;">${c.auto_closed || 0} verified</div></div>
+    <div><div class="muted">PENDING_YOU</div><div class="${c.needs_confirm ? 'warn' : 'ok'} bold" style="margin-top:2px;">${c.needs_confirm || 0} review</div></div>
+  `;
+
+  const vel = LOOPS_DATA.velocity_7d || [];
+  const vt = LOOPS_DATA.velocity_totals || { auto: 0, manual: 0, total: 0 };
+  document.getElementById("loops-vel-total").textContent = `${vt.total} CLOSED`;
+  document.getElementById("loops-velocity-panel").innerHTML = `
+    <div class="row" style="justify-content:space-between; align-items:center;">
+      <div>
+        <div class="ok spark">${renderSparkline(vel.map(d => d.total))}</div>
+        <div class="muted" style="margin-top:6px;">${vel.map(d => esc(d.label)).join(" ")}</div>
+      </div>
+      <div style="text-align:right;">
+        <div><span class="ok">■</span> Auto: <b>${vt.auto}</b></div>
+        <div><span class="pri">■</span> Confirmed: <b>${vt.manual}</b></div>
+      </div>
+    </div>
+  `;
+
+  renderLoopsQueueAndInspector();
+}
+
+function getFilteredLoops() {
+  const items = (LOOPS_DATA && LOOPS_DATA.items) || [];
+  if (LOOPS_FILTER === "all") return items;
+  if (LOOPS_FILTER === "open") return items.filter(i => i.status === "open" || i.status === "snoozed");
+  if (LOOPS_FILTER === "auto_closed") return items.filter(i => i.is_recent_auto_closed);
+  if (LOOPS_FILTER === "done") return items.filter(i => i.display_group === "closed_manual");
+  return items.filter(i => i.status === LOOPS_FILTER);
+}
+
+function setLoopsFilter(f) {
+  LOOPS_FILTER = f;
+  renderLoopsQueueAndInspector();
+}
+
+function selectLoopItem(id) {
+  LOOPS_SELECTED_ID = id;
+  renderLoopsQueueAndInspector();
+}
+
+function renderLoopsQueueAndInspector() {
+  if (!LOOPS_DATA) return;
+  const c = LOOPS_DATA.counts || {};
+  const filters = [
+    ["all", `ALL (${c.all || 0})`],
+    ["needs_confirm", `? CONFIRM (${c.needs_confirm || 0})`],
+    ["auto_closed", `✓ AUTO-CLOSED (${c.auto_closed || 0})`],
+    ["open", `[ ] OPEN (${c.open || 0})`],
+    ["done", `[x] DONE (${c.done || 0})`],
+  ];
+  document.getElementById("loops-filter-bar").innerHTML = filters.map(([id, lbl]) => `
+    <button class="${LOOPS_FILTER === id ? 'active' : ''}" data-loop-filter="${id}" onclick="setLoopsFilter('${id}')">${esc(lbl)}</button>
+  `).join("");
+
+  const visible = getFilteredLoops();
+  if (!visible.some(i => i.loop_id === LOOPS_SELECTED_ID)) {
+    LOOPS_SELECTED_ID = visible.length ? visible[0].loop_id : null;
+  }
+  const sel = visible.find(i => i.loop_id === LOOPS_SELECTED_ID) || null;
+
+  document.getElementById("loops-queue").innerHTML = visible.map(item => {
+    const isSel = sel && sel.loop_id === item.loop_id;
+    const badge =
+      item.status === "auto_closed" ? `<span class="pill pill-ok">AUTO ✓</span>` :
+      item.status === "needs_confirm" ? `<span class="pill pill-warn">? ${Math.round(item.confidence * 100)}%</span>` :
+      item.status === "closed_manual" ? `<span class="pill pill-muted">DONE</span>` :
+      item.status === "snoozed" ? `<span class="pill pill-muted">SNOOZED</span>` :
+      `<span class="pill pill-pri">OPEN</span>`;
+    const isClosed = item.status === "auto_closed" || item.status === "closed_manual";
+    return `
+      <button class="loop-q-row ${isSel ? 'selected' : ''}" data-loop-id="${esc(item.loop_id)}" onclick="selectLoopItem('${esc(item.loop_id)}')">
+        <div style="flex:1; min-width:0;">
+          <div class="row" style="gap:6px; margin-bottom:4px;">
+            ${badge}
+            <span class="muted">${esc(item.project)}</span>
+            <span class="muted">· ${item.age_days}d</span>
+          </div>
+          <div class="${isClosed ? 'done' : ''}">${inlineMd(item.text)}</div>
+        </div>
+        <span class="muted">${isSel ? "▶" : " "}</span>
+      </button>
+    `;
+  }).join("") || '<div class="box-body muted">No loops match this filter.</div>';
+
+  document.getElementById("loops-sel-id").textContent = sel ? sel.loop_id.slice(0, 8).toUpperCase() : "—";
+  if (!sel) {
+    document.getElementById("loops-inspector").innerHTML =
+      '<div class="muted">No Open Loop selected.</div>';
+    return;
+  }
+
+  const stClass = sel.status === "auto_closed" ? "pill-ok" : sel.status === "needs_confirm" ? "pill-warn" : "pill-muted";
+  const actionsHtml = sel.status === "needs_confirm"
+    ? `
+      <button id="act-confirm" class="btn-ok" onclick="resolveLoopAction('${esc(sel.loop_id)}','confirm')">[y] CONFIRM CLOSE</button>
+      <button id="act-keep-open" onclick="resolveLoopAction('${esc(sel.loop_id)}','keep_open')">[n] KEEP OPEN</button>
+      <button id="act-snooze" onclick="resolveLoopAction('${esc(sel.loop_id)}','snooze')">[s] SNOOZE 3d</button>
+    `
+    : (sel.status === "auto_closed" || sel.status === "closed_manual")
+    ? `<button id="act-undo" class="btn-warn" onclick="resolveLoopAction('${esc(sel.loop_id)}','undo')">[u] UNDO / REOPEN</button>`
+    : `<button id="act-close-manual" class="btn-ok" onclick="resolveLoopAction('${esc(sel.loop_id)}','close_manual')">[x] MARK CLOSED</button>`;
+
+  const probesHtml = (sel.probes && sel.probes.length)
+    ? sel.probes.map(p => `
+        <div class="probe-card">
+          <div class="kv"><span class="bold">${esc(p.name)}</span>${renderProbeBadge(p.status)}</div>
+          <div class="muted" style="margin-top:2px;">${esc(p.detail)}</div>
+        </div>
+      `).join("")
+    : '<div class="muted">No probe trace recorded yet — click ▶ RUN SWEEP.</div>';
+
+  const diffHtml = sel.diff
+    ? `
+      <div style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border);">
+        <div class="muted bold" style="margin-bottom:6px;">${sel.diff.kind === "proposed" ? "PROPOSED DIFF" : "APPLIED DIFF"} // memory/open-loops.md</div>
+        <div class="diff-box">
+          <div class="err">- ${esc(sel.diff.before)}</div>
+          <div class="ok">+ ${esc(sel.diff.after)}</div>
+        </div>
+      </div>
+    `
+    : "";
+
+  document.getElementById("loops-inspector").innerHTML = `
+    <div style="display:flex; flex-direction:column; gap:10px;">
+      <div>
+        <div class="row" style="justify-content:space-between;">
+          <span class="pill ${stClass}">${esc(sel.status.toUpperCase().replace("_", " "))}</span>
+          <span class="muted">verifier: <b>${esc(sel.verifier_type)}</b>${sel.probe_disabled ? " (disabled)" : ""}</span>
+        </div>
+        <div class="bold" style="margin-top:8px;">${inlineMd(sel.text)}</div>
+        <div class="muted" style="margin-top:4px;">${inlineMd(sel.proof_summary || "")}</div>
+      </div>
+      <div class="row" style="padding-top:8px; border-top:1px solid var(--border); gap:6px;">
+        ${actionsHtml}
+      </div>
+      <div style="padding-top:8px; border-top:1px solid var(--border);">
+        <div class="muted bold" style="margin-bottom:6px;">PROBE EXECUTION TRACE</div>
+        ${probesHtml}
+      </div>
+      ${diffHtml}
+    </div>
+  `;
+}
+
+async function runLoopSweep() {
+  toast("Running open-loop sweep...");
   try {
-    await api("/api/open-loops/toggle", { method: "POST", body: JSON.stringify({ line, text }) });
-    toast("Updated memory/open-loops.md");
-    await Promise.all([loadOpenLoops(), loadOverview()]);
+    const res = await api("/api/loops/sweep", { method: "POST", body: "{}" });
+    toast(`Sweep done: ${res.auto_closed_count} auto-closed, ${res.suggested_count} suggested (${res.evaluated} evaluated)`);
+    await Promise.all([loadOverview(), loadLoopsDashboard()]);
+  } catch (e) {
+    toast("Sweep failed: " + e.message);
+  }
+}
+
+async function resolveLoopAction(loopId, action) {
+  try {
+    await api("/api/loops/resolve", { method: "POST", body: JSON.stringify({ loop_id: loopId, action }) });
+    const labels = {
+      confirm: "Confirmed closed & logged to memory/log.md",
+      close_manual: "Marked [x] & logged to memory/log.md",
+      keep_open: "Kept open (suggestion suppressed until new evidence)",
+      snooze: "Snoozed suggestion for 3 days",
+      undo: "Reopened loop (auto-close probe disabled)",
+    };
+    toast(labels[action] || "Updated open loop");
+    await Promise.all([loadOverview(), loadLoopsDashboard()]);
   } catch (e) {
     toast("Error: " + e.message);
   }
+}
+
+async function startAiReview() {
+  try {
+    const res = await api("/api/loops/review-session", { method: "POST", body: "{}" });
+    if (res.launched) {
+      toast(`Started /review-open-loops session via ${res.runner}`);
+    } else {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try { await navigator.clipboard.writeText(res.prompt); } catch (_) {}
+      }
+      toast("Copied /review-open-loops prompt to clipboard");
+    }
+  } catch (e) {
+    toast("AI review launch error: " + e.message);
+  }
+}
+
+async function loadOpenLoops() {
+  return loadLoopsDashboard();
 }
 
 async function runBackfill() {
@@ -1595,13 +1912,34 @@ document.addEventListener("keydown", (e) => {
   const tag = (e.target && e.target.tagName) || "";
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
   if (e.key === "1") setTab("console");
-  else if (e.key === "2") setTab("vectors");
-  else if (e.key === "3") setTab("vault");
-  else if (e.key === "4") setTab("pipeline");
-  else if (e.key === "5") setTab("logs");
+  else if (e.key === "2") setTab("loops");
+  else if (e.key === "3") setTab("vectors");
+  else if (e.key === "4") setTab("vault");
+  else if (e.key === "5") setTab("pipeline");
+  else if (e.key === "6") setTab("logs");
   else if (e.key === "/") { e.preventDefault(); setTab("console"); document.getElementById("search-q").focus(); }
   else if (e.key === "r") runBackfill();
   else if (e.key === "t") toggleTheme();
+  else if (ACTIVE_TAB === "loops" && LOOPS_DATA) {
+    const visible = getFilteredLoops();
+    const idx = visible.findIndex(i => i.loop_id === LOOPS_SELECTED_ID);
+    const sel = idx >= 0 ? visible[idx] : null;
+    if ((e.key === "j" || e.key === "ArrowDown") && visible.length) {
+      e.preventDefault();
+      selectLoopItem(visible[(idx + 1 + visible.length) % visible.length].loop_id);
+    } else if ((e.key === "k" || e.key === "ArrowUp") && visible.length) {
+      e.preventDefault();
+      selectLoopItem(visible[(idx - 1 + visible.length) % visible.length].loop_id);
+    } else if (sel && sel.status === "needs_confirm" && e.key === "y") {
+      resolveLoopAction(sel.loop_id, "confirm");
+    } else if (sel && sel.status === "needs_confirm" && e.key === "n") {
+      resolveLoopAction(sel.loop_id, "keep_open");
+    } else if (sel && sel.status === "needs_confirm" && e.key === "s") {
+      resolveLoopAction(sel.loop_id, "snooze");
+    } else if (sel && (sel.status === "auto_closed" || sel.status === "closed_manual") && e.key === "u") {
+      resolveLoopAction(sel.loop_id, "undo");
+    }
+  }
 });
 
 // Boot
@@ -1610,9 +1948,9 @@ document.addEventListener("keydown", (e) => {
   const params = new URLSearchParams(window.location.search);
   const q = params.get("q");
   if (q) document.getElementById("search-q").value = q;
-  await Promise.all([runSearch(), loadOpenLoops()]);
+  await Promise.all([runSearch(), loadLoopsDashboard()]);
   const tab = params.get("tab");
-  if (tab && ["console", "vectors", "vault", "pipeline", "logs"].includes(tab)) {
+  if (tab && ["console", "loops", "vectors", "vault", "pipeline", "logs"].includes(tab)) {
     setTab(tab);
     if (tab === "vectors" && params.get("node")) {
       const idx = Math.max(0, parseInt(params.get("node"), 10) || 0);
@@ -1632,6 +1970,43 @@ document.addEventListener("keydown", (e) => {
 # ---------------------------------------------------------------------------
 # HTTP Server (Strict Loopback + Host Check + CSRF)
 # ---------------------------------------------------------------------------
+
+def start_ai_review_session(paths: memory_config.MemoryPaths | None = None) -> dict[str, Any]:
+    """Launch an interactive `/review-open-loops` conversation or return a clipboard prompt."""
+    p = paths or memory_config.resolve_paths()
+    dash = loop_evaluator.get_loops_dashboard(paths=p)
+    counts = dash["counts"]
+    prompt = (
+        "Run /review-open-loops using the personal-memory MCP loop tools. "
+        f"Current queue: {counts['auto_closed']} auto-closed (last 7d), "
+        f"{counts['needs_confirm']} suggested closures awaiting confirmation, "
+        f"and {counts['open']} active open loops. "
+        "Start by celebrating the auto-closed wins and then walk me through each suggested closure one by one."
+    )
+    if os.environ.get("MEMORY_WEB_DISABLE_RUNNER_LAUNCH", "").strip() == "1":
+        return {"launched": False, "runner": "clipboard", "prompt": prompt, "reason": "Runner launch disabled in test mode"}
+
+    agentapi = shutil.which("agentapi") or str(Path.home() / ".gemini" / "antigravity" / "bin" / "agentapi")
+    if agentapi and Path(agentapi).exists():
+        try:
+            subprocess.Popen(
+                [agentapi, "new-conversation", "--title=Review Open Loops", prompt],
+                cwd=str(p.vault_dir),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"launched": True, "runner": "agentapi", "prompt": prompt}
+        except Exception as exc:
+            return {"launched": False, "runner": "clipboard", "prompt": prompt, "reason": str(exc)}
+
+    return {
+        "launched": False,
+        "runner": "clipboard",
+        "prompt": prompt,
+        "reason": "agentapi CLI not found; prompt ready to paste into your AI chat",
+    }
+
 
 def make_handler(csrf_token: str, port: int) -> type[BaseHTTPRequestHandler]:
     class MemoryWebHandler(BaseHTTPRequestHandler):
@@ -1712,6 +2087,9 @@ def make_handler(csrf_token: str, port: int) -> type[BaseHTTPRequestHandler]:
                     self._send_json(read_vault_file(rel))
                 elif parsed.path == "/api/open-loops":
                     self._send_json({"items": parse_open_loops()})
+                elif parsed.path == "/api/loops":
+                    status_f = qs.get("status", ["all"])[0]
+                    self._send_json(loop_evaluator.get_loops_dashboard(status_filter=status_f))
                 elif parsed.path == "/api/logs":
                     self._send_json(read_logs())
                 else:
@@ -1742,6 +2120,20 @@ def make_handler(csrf_token: str, port: int) -> type[BaseHTTPRequestHandler]:
                     line_idx = int(body["line"])
                     expected = str(body.get("text", ""))
                     self._send_json(toggle_open_loop(line_idx, expected))
+                elif parsed.path == "/api/loops/sweep":
+                    dry_run = bool(body.get("dry_run", False))
+                    res = loop_evaluator.run_sweep(trigger="manual", dry_run=dry_run)
+                    self._send_json(res)
+                elif parsed.path == "/api/loops/resolve":
+                    loop_id = str(body["loop_id"])
+                    action = str(body["action"])
+                    note = str(body.get("note", ""))
+                    snooze_days = int(body.get("snooze_days", loop_evaluator.DEFAULT_SNOOZE_DAYS))
+                    self._send_json(
+                        loop_evaluator.resolve_loop(loop_id, action, note=note, snooze_days=snooze_days)
+                    )
+                elif parsed.path == "/api/loops/review-session":
+                    self._send_json(start_ai_review_session())
                 elif parsed.path == "/api/backfill":
                     _PCA_CACHE.clear()
                     self._send_json(memory_store.backfill_from_memory_dir())
@@ -1875,6 +2267,7 @@ def setup_demo_environment(*, allow_ollama: bool = True) -> tuple[tempfile.Tempo
     if allow_ollama:
         try:
             memory_store.backfill_from_memory_dir()
+            loop_evaluator.seed_demo_loop_evals(memory_config.resolve_paths())
             return tmp, embed_source
         except Exception:
             pass
@@ -1882,6 +2275,7 @@ def setup_demo_environment(*, allow_ollama: bool = True) -> tuple[tempfile.Tempo
     # Offline fallback: patch embed_texts for the lifetime of this demo session
     memory_store.embed_texts = _demo_offline_embed  # type: ignore[assignment]
     memory_store.backfill_from_memory_dir()
+    loop_evaluator.seed_demo_loop_evals(memory_config.resolve_paths())
     return tmp, "offline deterministic fallback (Ollama not reachable)"
 
 

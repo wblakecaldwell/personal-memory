@@ -452,7 +452,7 @@ class ConsolidatorTestCase(unittest.TestCase):
         prompt = runner_cmd[-1]
         self.assertIn("[MEMORY_CONSOLIDATION]", prompt)
         self.assertIn("open-loops.md", prompt)
-        self.assertIn("remove it from", prompt)
+        self.assertIn("check it off in place", prompt)
         self.assertIn("ACTUAL historical date", prompt)
         self.assertIn("Do NOT run shell commands", prompt)
         self.assertIn("2026-11-15", prompt)

@@ -346,6 +346,14 @@ class InstallPlan:
         return self.gemini_dir / "rules" / "memory_privacy.md"
 
     @property
+    def review_loops_skill_path(self) -> Path:
+        return self.gemini_dir / "skills" / "review-open-loops" / "SKILL.md"
+
+    @property
+    def vault_hooks_path(self) -> Path:
+        return self.vault_dir / ".agents" / "hooks.json"
+
+    @property
     def sidecar_config_path(self) -> Path:
         return self.gemini_dir / "sidecars" / "memory-consolidator" / "sidecar.json"
 
@@ -1337,6 +1345,34 @@ def execute_install(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> dict
     else:
         ui.skip("Global privacy rule", "skipped")
         results["rule"] = "skipped"
+
+    # 6b2. Interactive review-open-loops skill & vault-scoped SessionStart hook
+    skill_src = plan.engine_root / "templates" / "skills" / "review-open-loops" / "SKILL.md"
+    if skill_src.exists() and (plan.install_mcp or plan.install_privacy_rule or plan.gemini_dir.exists()):
+        skill_dst = plan.review_loops_skill_path
+        if plan.dry_run:
+            ui.skip("Would install review-open-loops skill", _abbrev_home(skill_dst))
+            results["review_loops_skill"] = "dry-run"
+        else:
+            _atomic_write_text(skill_dst, skill_src.read_text(encoding="utf-8"))
+            ui.ok("Installed review-open-loops skill", _abbrev_home(skill_dst))
+            results["review_loops_skill"] = "installed"
+
+    hook_tpl = plan.engine_root / "templates" / "vault" / "hooks.json.example"
+    if hook_tpl.exists():
+        hook_dst = plan.vault_hooks_path
+        if plan.dry_run:
+            ui.skip("Would install vault-scoped SessionStart hook", _abbrev_home(hook_dst))
+            results["vault_hooks"] = "dry-run"
+        else:
+            rendered_hook = (
+                hook_tpl.read_text(encoding="utf-8")
+                .replace("__PYTHON_BIN__", plan.python_bin)
+                .replace("__ENGINE_ROOT__", str(plan.engine_root))
+            )
+            _atomic_write_text(hook_dst, rendered_hook)
+            ui.ok("Installed vault-scoped SessionStart hook", _abbrev_home(hook_dst))
+            results["vault_hooks"] = "installed"
 
     # 6c. Consolidator Daemon (Antigravity sidecar, macOS launchd, Linux systemd, or none)
     if plan.consolidator_host == "sidecar":

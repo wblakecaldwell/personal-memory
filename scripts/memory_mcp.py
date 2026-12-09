@@ -15,6 +15,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import loop_evaluator  # noqa: E402
 import memory_store  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -67,6 +68,89 @@ TOOLS = [
         "description": "Return active/archived memory counts, topic breakdown, DB size, and active embedding backend.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "loops_list",
+        "description": (
+            "List Open Loops with evaluator status (needs_confirm, auto_closed, open, snoozed, done), "
+            "probe traces, confidence scores, and 7-day closure velocity."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "description": "Filter status: all, needs_confirm, auto_closed, open, snoozed, done",
+                    "default": "all",
+                }
+            },
+        },
+    },
+    {
+        "name": "loops_resolve",
+        "description": (
+            "Resolve an Open Loop after explicit user confirmation: confirm (check off [x] & log), "
+            "close_manual (check off [x] & log), keep_open (dismiss suggestion until newer evidence), "
+            "snooze (hide suggestion for snooze_days), or undo (revert [x] -> [ ] and disable auto-close probe)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "loop_id": {"type": "string", "description": "Stable loop_id from loops_list"},
+                "action": {
+                    "type": "string",
+                    "enum": ["confirm", "close_manual", "keep_open", "snooze", "undo"],
+                    "description": "Resolution action to apply",
+                },
+                "note": {"type": "string", "description": "Optional short outcome note for memory/log.md", "default": ""},
+                "snooze_days": {"type": "integer", "description": "Days to snooze (when action=snooze)", "default": 3},
+            },
+            "required": ["loop_id", "action"],
+        },
+    },
+    {
+        "name": "loops_suggest_close",
+        "description": (
+            "Propose a Suggested Closure for an Open Loop when conversation evidence indicates it may be done. "
+            "Never silently closes the loop; marks it needs_confirm for user approval."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "loop_id": {"type": "string", "description": "Stable loop_id from loops_list"},
+                "confidence": {"type": "number", "description": "Confidence between 0.0 and 1.0", "default": 0.8},
+                "rationale": {"type": "string", "description": "Why this loop appears closed"},
+                "proof_tag": {"type": "string", "description": "Short tag e.g. CHAT_SIGNAL", "default": "CHAT_SIGNAL"},
+                "evidence_detail": {"type": "string", "description": "Specific quote or signal supporting the suggestion", "default": ""},
+            },
+            "required": ["loop_id", "rationale"],
+        },
+    },
+    {
+        "name": "loops_split",
+        "description": (
+            "Split a partially completed Open Loop into a closed [x] item (logged to memory/log.md) "
+            "and a new [ ] follow-up Open Loop for the remaining work."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "loop_id": {"type": "string", "description": "Stable loop_id from loops_list"},
+                "completed_part": {"type": "string", "description": "Description of the completed portion"},
+                "remaining_part": {"type": "string", "description": "Description of the remaining follow-up loop"},
+            },
+            "required": ["loop_id", "completed_part", "remaining_part"],
+        },
+    },
+    {
+        "name": "loops_evaluate",
+        "description": "Run an on-demand Open-Loop Sweep (deterministic probes + heuristic suggestions).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dry_run": {"type": "boolean", "description": "Preview without writing changes", "default": False}
+            },
+        },
+    },
 ]
 
 
@@ -96,6 +180,31 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         )
     elif name == "memory_stats":
         result = memory_store.get_stats()
+    elif name == "loops_list":
+        result = loop_evaluator.get_loops_dashboard(status_filter=str(arguments.get("status", "all")))
+    elif name == "loops_resolve":
+        result = loop_evaluator.resolve_loop(
+            loop_id=str(arguments["loop_id"]),
+            action=str(arguments["action"]),
+            note=str(arguments.get("note", "")),
+            snooze_days=int(arguments.get("snooze_days", loop_evaluator.DEFAULT_SNOOZE_DAYS)),
+        )
+    elif name == "loops_suggest_close":
+        result = loop_evaluator.suggest_close_loop(
+            loop_id=str(arguments["loop_id"]),
+            confidence=float(arguments.get("confidence", 0.8)),
+            rationale=str(arguments["rationale"]),
+            proof_tag=str(arguments.get("proof_tag", "CHAT_SIGNAL")),
+            evidence_detail=str(arguments.get("evidence_detail", "")),
+        )
+    elif name == "loops_split":
+        result = loop_evaluator.split_loop(
+            loop_id=str(arguments["loop_id"]),
+            completed_part=str(arguments["completed_part"]),
+            remaining_part=str(arguments["remaining_part"]),
+        )
+    elif name == "loops_evaluate":
+        result = loop_evaluator.run_sweep(trigger="mcp", dry_run=bool(arguments.get("dry_run", False)))
     else:
         raise ValueError(f"Unknown tool: {name}")
 

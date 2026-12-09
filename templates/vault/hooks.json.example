@@ -1,0 +1,11 @@
+{
+  "open-loops-session-heads-up": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "__PYTHON_BIN__ __ENGINE_ROOT__/scripts/loops_session_hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}
