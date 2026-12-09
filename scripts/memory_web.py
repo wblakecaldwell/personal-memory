@@ -938,8 +938,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .md-view h3 { font-size: 12px; color: var(--warn); margin: 10px 0 4px; }
   .md-view li { margin: 3px 0; }
   .md-view code { background: var(--panel2); border: 1px solid var(--border); padding: 0 4px; }
-  .stage-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
-  @media (max-width: 900px) { .stage-grid { grid-template-columns: 1fr; } }
+  .stage-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+  @media (max-width: 1080px) { .stage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 720px) { .stage-grid { grid-template-columns: 1fr; } }
   .stage { padding: 8px; border: 1px solid var(--border); background: var(--panel2); }
   .footer-bar {
     position: fixed; bottom: 0; left: 0; right: 0;

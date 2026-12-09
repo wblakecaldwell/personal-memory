@@ -61,8 +61,10 @@ Displays active/archived memory atom counts, `vectors.db` size, open loops, embe
 ### `[2] LOOPS` — Open-Loop Closure Command Center
 
 Dedicated triage dashboard for **Open Loops** backed by `scripts/loop_evaluator.py` (see [docs/open-loops.md](open-loops.md)):
-- Highlights **Auto-Closed** wins from the last 7 days (with one-click **Undo** via `u`) and surfaces **Suggested Closures** (`needs_confirm`) with confidence percentages, probe traces, and evidence details.
-- Displays a 7-day closure velocity sparkline, status filter pills (`ALL`, `CONFIRM`, `AUTO-CLOSED`, `OPEN`, `SNOOZED`, `DONE`), an on-demand **RUN SWEEP** button (`POST /api/loops/sweep`), and keyboard-driven triage (`j`/`k`, `y`, `n`, `s`, `u`).
+- Highlights **Auto-Closed** wins from the last 7 days (with one-click **Undo** via `u`) and surfaces **Suggested Closures** (`needs_confirm`) with confidence percentages, probe traces, and proposed Markdown diffs.
+- Displays a 7-day closure velocity sparkline, status filter pills (`ALL`, `? CONFIRM`, `AUTO-CLOSED`, `OPEN`, `DONE`), an on-demand **RUN SWEEP** button (`POST /api/loops/sweep`), **START AI REVIEW**, and keyboard-driven triage (`j`/`k`, `y`, `n`, `s`, `u`).
+
+![Open-Loop Closure Command Center](screenshots/web-loops.png)
 
 ### `[3] VECTOR SPACE` — 2D PCA & Exact 768D Neighbors
 

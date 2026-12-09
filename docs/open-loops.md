@@ -110,4 +110,6 @@ The `[2] LOOPS` tab in `scripts/memory_web.py` exposes:
 - `POST /api/loops/resolve` — apply `confirm`, `close_manual`, `keep_open`, `snooze`, or `undo` (CSRF-protected)
 - `POST /api/loops/review-session` — launch/trigger an interactive Review Session prompt (CSRF-protected)
 
+![Open-Loop Closure Command Center](screenshots/web-loops.png)
+
 See [docs/web-console.md](web-console.md) for keyboard shortcuts (`j`/`k`, `y`/`n`/`s`/`u`) and tab details.
