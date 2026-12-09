@@ -274,7 +274,7 @@ class InstallerTestCase(unittest.TestCase):
             self.assertTrue(any("[current:" in p and "Config file path" in p for p in seen_prompts))
             self.assertTrue(any("[current:" in p and "Ollama embedding model" in p for p in seen_prompts))
             self.assertTrue(any("Update personal-memory MCP server" in p for p in seen_prompts))
-            self.assertTrue(any("Update Antigravity consolidator sidecar" in p for p in seen_prompts))
+            self.assertIn("Consolidator daemon host", out)
             self.assertIn("current  ", out)
             self.assertIn("update  ", out)
 
@@ -368,13 +368,13 @@ class InstallerTestCase(unittest.TestCase):
 
             called_cmds: list[list[str]] = []
 
-            def fake_run_cmd(cmd: list[str], env: dict[str, str] | None = None, check: bool = True) -> Any:
+            def fake_run_cmd(cmd: list[str], env: dict[str, str] | None = None, check: bool = True):
                 called_cmds.append(cmd)
-                if "--init-watermark" in cmd:
+                if "--init" in cmd:
                     (state / "watermark.json").write_text('{"conv-old": 10}\n', encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
-            # First install (no watermark.json yet) -> runs backfill AND --init-watermark
+            # First install (no watermark.json yet) -> runs backfill AND --init
             with mock.patch.object(install, "_run_cmd", side_effect=fake_run_cmd):
                 install.execute_install(
                     install.UI(color=False, stream=io.StringIO()),
@@ -382,9 +382,9 @@ class InstallerTestCase(unittest.TestCase):
                     {"ollama_bin": None, "ollama_running": False, "ollama_models": []},
                 )
             self.assertTrue(any("backfill" in c for c in called_cmds))
-            self.assertTrue(any("--init-watermark" in c for c in called_cmds))
+            self.assertTrue(any("--init" in c for c in called_cmds))
 
-            # Second install (watermark.json already exists) -> runs backfill, skips --init-watermark
+            # Second install (watermark.json already exists) -> runs backfill, skips --init
             called_cmds.clear()
             with mock.patch.object(install, "_run_cmd", side_effect=fake_run_cmd):
                 install.execute_install(
@@ -393,8 +393,122 @@ class InstallerTestCase(unittest.TestCase):
                     {"ollama_bin": None, "ollama_running": False, "ollama_models": []},
                 )
             self.assertTrue(any("backfill" in c for c in called_cmds))
-            self.assertFalse(any("--init-watermark" in c for c in called_cmds))
+            self.assertFalse(any("--init" in c for c in called_cmds))
             self.assertEqual(json.loads((state / "watermark.json").read_text(encoding="utf-8")), {"conv-old": 10})
+
+    def test_standalone_consolidator_launchd_and_systemd_hosts_and_source_flags(self) -> None:
+        import io
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vault = root / "vault"
+            state = root / "state"
+            cfg = root / "config" / "config.env"
+            gemini = root / "gemini-absent"
+            launch_dir = root / "LaunchAgents"
+            systemd_dir = root / "systemd-user"
+
+            # 1) launchd host with explicit sources, runner, lookback, and exclude paths
+            plan_ld = install.InstallPlan(
+                engine_root=ENGINE_ROOT,
+                python_bin=sys.executable,
+                config_file=cfg,
+                vault_dir=vault,
+                state_dir=state,
+                gemini_dir=gemini,
+                transcript_sources=["claude-code", "codex"],
+                consolidator_runner="claude",
+                history_lookback_days=15,
+                exclude_paths="~/Work",
+                install_ollama_model=False,
+                run_backfill=False,
+                install_mcp=False,
+                install_privacy_rule=False,
+                consolidator_host="launchd",
+                launch_agents_dir=launch_dir,
+            )
+            install.execute_install(
+                install.UI(color=False, stream=io.StringIO()),
+                plan_ld,
+                {"ollama_bin": None, "ollama_running": False, "ollama_models": []},
+            )
+            cfg_text = cfg.read_text(encoding="utf-8")
+            self.assertIn('MEMORY_TRANSCRIPT_SOURCES="claude-code,codex"', cfg_text)
+            self.assertIn('MEMORY_CONSOLIDATOR_RUNNER="claude"', cfg_text)
+            self.assertIn('MEMORY_HISTORY_LOOKBACK_DAYS="15"', cfg_text)
+            self.assertIn('MEMORY_EXCLUDE_PATHS="~/Work"', cfg_text)
+            self.assertTrue(plan_ld.consolidator_launchd_plist_path.exists())
+            pl = plistlib.loads(plan_ld.consolidator_launchd_plist_path.read_bytes())
+            self.assertIn(str(ENGINE_ROOT / "scripts" / "memory-consolidator.py"), pl["ProgramArguments"])
+            self.assertIn("--daemon", pl["ProgramArguments"])
+
+            # Antigravity-free install passes doctor cleanly!
+            (state / "vectors.db").touch()
+            with mock.patch.object(install, "check_ollama_models", return_value=(True, ["nomic-embed-text:latest"])):
+                self.assertEqual(install.run_doctor(install.UI(color=False, stream=io.StringIO()), plan_ld), 0)
+
+            # 2) systemd host
+            plan_sd = install.InstallPlan(
+                engine_root=ENGINE_ROOT,
+                python_bin=sys.executable,
+                config_file=cfg,
+                vault_dir=vault,
+                state_dir=state,
+                gemini_dir=gemini,
+                install_ollama_model=False,
+                run_backfill=False,
+                install_mcp=False,
+                install_privacy_rule=False,
+                consolidator_host="systemd",
+                systemd_user_dir=systemd_dir,
+            )
+            install.execute_install(
+                install.UI(color=False, stream=io.StringIO()),
+                plan_sd,
+                {"ollama_bin": None, "ollama_running": False, "ollama_models": []},
+            )
+            self.assertTrue(plan_sd.consolidator_systemd_service_path.exists())
+            unit = plan_sd.consolidator_systemd_service_path.read_text(encoding="utf-8")
+            self.assertIn("memory-consolidator.py --daemon", unit)
+
+    def test_interactive_install_allows_unselecting_detected_sources(self) -> None:
+        import io
+        import transcript_sources as ts
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plan = install.InstallPlan(
+                engine_root=ENGINE_ROOT,
+                python_bin=sys.executable,
+                config_file=root / "config.env",
+                vault_dir=root / "vault",
+                state_dir=root / "state",
+                gemini_dir=root / "gemini",
+                install_ollama_model=False,
+                run_backfill=False,
+            )
+            env_info = {
+                "ollama_bin": None,
+                "ollama_running": False,
+                "ollama_models": [],
+                "detected_sources": [
+                    ts.SourceStatus("antigravity", "Antigravity", True, True, 10, [], []),
+                    ts.SourceStatus("claude-code", "Claude Code", True, True, 5, [], []),
+                    ts.SourceStatus("codex", "Codex", True, True, 2, [], []),
+                ],
+                "available_runners": {"agentapi": "/bin/agentapi", "claude": "/bin/claude", "codex": None},
+            }
+
+            def fake_input(prompt: str = "") -> str:
+                if "Include Codex transcripts?" in prompt:
+                    return "n"
+                return ""
+
+            with mock.patch("builtins.input", side_effect=fake_input):
+                install.configure_interactive(install.UI(color=False, stream=io.StringIO()), plan, env_info)
+
+            self.assertEqual(plan.transcript_sources, ["antigravity", "claude-code"])
 
 
 if __name__ == "__main__":

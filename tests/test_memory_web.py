@@ -122,6 +122,49 @@ class MemoryWebTestCase(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["files"][0]["name"], "sync.out.log")
 
+    def test_watermark_reads_v1_flat_and_v2_multi_source_formats(self) -> None:
+        wm_path = self.state / "watermark.json"
+
+        # 1) Legacy flat v1 (fixes pre-existing 0 conv bug)
+        wm_path.write_text(json.dumps({"uuid-1": 10, "uuid-2": 22}) + "\n", encoding="utf-8")
+        st, raw = self._req("/api/overview")
+        self.assertEqual(st, 200)
+        ov = json.loads(raw)
+        self.assertEqual(ov["watermark"]["version"], 1)
+        self.assertEqual(ov["watermark"]["conversations"], 2)
+        self.assertEqual(ov["watermark"]["sessions"], 2)
+        self.assertEqual(ov["watermark"]["by_source"], {"antigravity": 2})
+
+        # 2) Structured v2 multi-source format
+        wm_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "initialized_sources": ["antigravity", "claude-code", "codex"],
+                    "sessions": {
+                        "antigravity:a1": 5,
+                        "claude-code:c1": 12,
+                        "claude-code:c2": 34,
+                        "codex:x1": 8,
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        st, raw = self._req("/api/overview")
+        self.assertEqual(st, 200)
+        ov = json.loads(raw)
+        self.assertEqual(ov["watermark"]["version"], 2)
+        self.assertEqual(ov["watermark"]["sessions"], 4)
+        self.assertEqual(ov["watermark"]["by_source"], {"antigravity": 1, "claude-code": 2, "codex": 1})
+        self.assertIn("transcript_sources", ov)
+        self.assertIn("runner", ov["transcript_sources"])
+        self.assertIn("zstd", ov["transcript_sources"])
+        src_map = {s["source"]: s for s in ov["transcript_sources"]["sources"]}
+        self.assertEqual(src_map["claude-code"]["checkpointed"], 2)
+        self.assertEqual(src_map["codex"]["checkpointed"], 1)
+
     def test_vector_space_pca_and_exact_neighbors(self) -> None:
         st, raw = self._req("/api/vectors?threshold=0.70")
         self.assertEqual(st, 200)

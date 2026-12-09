@@ -44,6 +44,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import memory_config  # noqa: E402
+import transcript_sources  # noqa: E402
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -311,17 +312,30 @@ class InstallPlan:
     ollama_embed_model: str = "nomic-embed-text"
     ollama_chat_model: str = ""
     gemini_api_key: str = ""
+    transcript_sources: list[str] | None = None  # None -> "auto"
+    consolidator_runner: str = "auto"  # "auto" | "agentapi" | "claude" | "codex"
+    consolidator_model: str = ""
+    history_lookback_days: float | None = None  # None -> all history, 0 -> fresh start
+    exclude_paths: str = ""
     overwrite_config: bool = False
     install_ollama_model: bool = True
     run_backfill: bool = True
     install_mcp: bool = True
     install_privacy_rule: bool = True
     install_sidecar: bool = True
+    consolidator_host: str = "sidecar"  # "sidecar" | "launchd" | "systemd" | "none"
     web_console_mode: str = "none"  # "none" | "sidecar" | "launchd"
     web_port: int = 8787
     launch_agents_dir: Path | None = None
+    systemd_user_dir: Path | None = None
     ssh_target: str = ""
     dry_run: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.install_sidecar and self.consolidator_host == "sidecar":
+            self.consolidator_host = "none"
+        elif self.consolidator_host != "sidecar":
+            self.install_sidecar = False
 
     @property
     def mcp_config_path(self) -> Path:
@@ -334,6 +348,20 @@ class InstallPlan:
     @property
     def sidecar_config_path(self) -> Path:
         return self.gemini_dir / "sidecars" / "memory-consolidator" / "sidecar.json"
+
+    @property
+    def consolidator_launchd_label(self) -> str:
+        return f"com.{getpass.getuser()}.personal-memory-consolidator"
+
+    @property
+    def consolidator_launchd_plist_path(self) -> Path:
+        base = self.launch_agents_dir or (Path.home() / "Library" / "LaunchAgents")
+        return base / f"{self.consolidator_launchd_label}.plist"
+
+    @property
+    def consolidator_systemd_service_path(self) -> Path:
+        base = self.systemd_user_dir or (Path.home() / ".config" / "systemd" / "user")
+        return base / "personal-memory-consolidator.service"
 
     @property
     def web_sidecar_config_path(self) -> Path:
@@ -406,13 +434,31 @@ def _atomic_write_text(path: Path, content: str, mode: int | None = None) -> Non
 
 
 def _render_config_env(plan: InstallPlan) -> str:
+    sources_val = (
+        ",".join(plan.transcript_sources)
+        if plan.transcript_sources is not None
+        else "auto"
+    )
     lines = [
         "# personal-memory configuration (local per-machine, never commit to Git)",
         f'MEMORY_VAULT="{plan.vault_dir}"',
         f'MEMORY_STATE="{plan.state_dir}"',
         f'MEMORY_EMBED_BACKEND="{plan.embed_backend}"',
         f'OLLAMA_EMBED_MODEL="{plan.ollama_embed_model}"',
+        f'MEMORY_TRANSCRIPT_SOURCES="{sources_val}"',
+        f'MEMORY_CONSOLIDATOR_RUNNER="{plan.consolidator_runner}"',
     ]
+    if plan.consolidator_model:
+        lines.append(f'MEMORY_CONSOLIDATOR_MODEL="{plan.consolidator_model}"')
+    if plan.history_lookback_days is not None:
+        days_str = (
+            str(int(plan.history_lookback_days))
+            if float(plan.history_lookback_days).is_integer()
+            else str(plan.history_lookback_days)
+        )
+        lines.append(f'MEMORY_HISTORY_LOOKBACK_DAYS="{days_str}"')
+    if plan.exclude_paths:
+        lines.append(f'MEMORY_EXCLUDE_PATHS="{plan.exclude_paths}"')
     if plan.ollama_chat_model:
         lines.append(f'OLLAMA_CHAT_MODEL="{plan.ollama_chat_model}"')
     if plan.gemini_api_key:
@@ -465,6 +511,62 @@ def build_web_sidecar_config(plan: InstallPlan) -> dict[str, Any]:
     if plan.config_file.resolve() != default_cfg:
         data["env"] = {"MEMORY_CONFIG_FILE": str(plan.config_file)}
     return data
+
+
+def _daemon_path_env() -> str:
+    home = str(Path.home())
+    parts = [
+        f"{home}/.local/bin",
+        f"{home}/.gemini/antigravity/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    return ":".join(parts)
+
+
+def build_consolidator_launchd_plist(plan: InstallPlan) -> bytes:
+    env_vars: dict[str, str] = {"PATH": _daemon_path_env()}
+    default_cfg = (Path.home() / ".config" / "personal-memory" / "config.env").resolve()
+    if plan.config_file.resolve() != default_cfg:
+        env_vars["MEMORY_CONFIG_FILE"] = str(plan.config_file)
+    plist_obj: dict[str, Any] = {
+        "Label": plan.consolidator_launchd_label,
+        "ProgramArguments": [
+            plan.python_bin,
+            "-u",
+            str(plan.engine_root / "scripts" / "memory-consolidator.py"),
+            "--daemon",
+        ],
+        "EnvironmentVariables": env_vars,
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(plan.state_dir / "logs" / "consolidator.out.log"),
+        "StandardErrorPath": str(plan.state_dir / "logs" / "consolidator.err.log"),
+    }
+    return plistlib.dumps(plist_obj)
+
+
+def build_consolidator_systemd_unit(plan: InstallPlan) -> str:
+    env_lines = [f'Environment="PATH={_daemon_path_env()}"']
+    default_cfg = (Path.home() / ".config" / "personal-memory" / "config.env").resolve()
+    if plan.config_file.resolve() != default_cfg:
+        env_lines.append(f'Environment="MEMORY_CONFIG_FILE={plan.config_file}"')
+    env_block = "\n".join(env_lines)
+    return (
+        "[Unit]\n"
+        "Description=Personal Memory Consolidator Daemon\n"
+        "After=network.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={plan.python_bin} -u {plan.engine_root / 'scripts' / 'memory-consolidator.py'} --daemon\n"
+        f"{env_block}\n"
+        "Restart=always\n"
+        "RestartSec=10\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
 
 
 def build_web_launchd_plist(plan: InstallPlan) -> bytes:
@@ -556,19 +658,42 @@ def run_preflight(ui: UI, plan: InstallPlan) -> dict[str, Any]:
     if plan.gemini_dir.exists():
         ui.ok("Antigravity config dir", _abbrev_home(plan.gemini_dir))
     else:
-        ui.skip("Antigravity config dir", f"will create {_abbrev_home(plan.gemini_dir)}")
+        ui.skip("Antigravity config dir", f"not present ({_abbrev_home(plan.gemini_dir)})")
 
-    agentapi_bin = shutil.which("agentapi") or str(Path.home() / ".gemini" / "antigravity" / "bin" / "agentapi")
-    if Path(agentapi_bin).exists():
-        ui.ok("Antigravity CLI (agentapi)", _abbrev_home(agentapi_bin))
+    detected_sources = transcript_sources.detect_sources(config_file=plan.config_file)
+    found_sources = [s for s in detected_sources if s.detected]
+    if found_sources:
+        summary = ", ".join(f"{s.display_name} ({s.session_files})" for s in found_sources)
+        ui.ok("Transcript sources detected", summary)
     else:
-        ui.skip("agentapi not found", "sidecar markdown watcher still works; transcript sweep needs agentapi")
+        ui.skip("Transcript sources", "none detected yet (will auto-detect when created)")
+
+    zstd_ok, zstd_detail = transcript_sources.zstd_support()
+    if any(s.source == "codex" and s.detected for s in detected_sources):
+        if zstd_ok:
+            ui.ok("Codex zstd support", zstd_detail)
+        else:
+            ui.warn("Codex zstd unavailable", zstd_detail)
+
+    available_runners = transcript_sources.detect_runners()
+    installed_runners = [r for r in transcript_sources.RUNNER_ORDER if available_runners.get(r)]
+    if installed_runners:
+        ui.ok("Consolidation runner CLI(s)", ", ".join(installed_runners))
+    else:
+        ui.warn(
+            "No consolidation runner CLI found",
+            "install Antigravity (agentapi), Claude Code (claude), or Codex (codex) for transcript sweeps",
+        )
 
     return {
         "git_bin": git_bin,
         "ollama_bin": ollama_bin,
         "ollama_running": ollama_running,
         "ollama_models": ollama_models,
+        "detected_sources": detected_sources,
+        "available_runners": available_runners,
+        "zstd_ok": zstd_ok,
+        "zstd_detail": zstd_detail,
     }
 
 
@@ -592,15 +717,35 @@ def detect_existing_install(plan: InstallPlan) -> dict[str, Any]:
 
     sidecar_installed = False
     sidecar_stale = False
+    consolidator_host_existing = "none"
+    consolidator_stale = False
     if plan.sidecar_config_path.exists():
+        sidecar_installed = True
+        consolidator_host_existing = "sidecar"
         try:
             sc = json.loads(plan.sidecar_config_path.read_text(encoding="utf-8"))
             if isinstance(sc, dict):
-                sidecar_installed = True
                 args = sc.get("args") or []
                 sidecar_stale = expected_sidecar not in args
+                consolidator_stale = sidecar_stale
         except (json.JSONDecodeError, OSError):
             sidecar_installed = False
+            consolidator_stale = True
+    elif plan.consolidator_launchd_plist_path.exists():
+        consolidator_host_existing = "launchd"
+        try:
+            pl = plistlib.loads(plan.consolidator_launchd_plist_path.read_bytes())
+            args = pl.get("ProgramArguments") or []
+            consolidator_stale = expected_sidecar not in args
+        except Exception:
+            consolidator_stale = True
+    elif plan.consolidator_systemd_service_path.exists():
+        consolidator_host_existing = "systemd"
+        try:
+            unit_text = plan.consolidator_systemd_service_path.read_text(encoding="utf-8")
+            consolidator_stale = expected_sidecar not in unit_text
+        except OSError:
+            consolidator_stale = True
 
     ssh_origin = ""
     if (plan.vault_dir / ".git").is_dir():
@@ -637,7 +782,9 @@ def detect_existing_install(plan: InstallPlan) -> dict[str, Any]:
     rule_exists = plan.privacy_rule_path.exists()
 
     return {
-        "any_installed": any((vault_exists, config_exists, mcp_installed, sidecar_installed, rule_exists)),
+        "any_installed": any(
+            (vault_exists, config_exists, mcp_installed, sidecar_installed, consolidator_host_existing != "none", rule_exists)
+        ),
         "vault": vault_exists,
         "state": state_exists,
         "vectors_db": (plan.state_dir / "vectors.db").exists(),
@@ -647,10 +794,22 @@ def detect_existing_install(plan: InstallPlan) -> dict[str, Any]:
         "rule": rule_exists,
         "sidecar": sidecar_installed,
         "sidecar_stale": sidecar_stale,
+        "consolidator_host": consolidator_host_existing,
+        "consolidator_stale": consolidator_stale,
         "web_mode": web_mode,
         "web_stale": web_stale,
         "ssh_origin": ssh_origin,
     }
+
+
+def _consolidator_host_path(plan: InstallPlan, host: str) -> str:
+    if host == "sidecar":
+        return _abbrev_home(plan.sidecar_config_path)
+    if host == "launchd":
+        return _abbrev_home(plan.consolidator_launchd_plist_path)
+    if host == "systemd":
+        return _abbrev_home(plan.consolidator_systemd_service_path)
+    return "disabled"
 
 
 def print_current_config(ui: UI, plan: InstallPlan, existing: dict[str, Any]) -> None:
@@ -664,15 +823,27 @@ def print_current_config(ui: UI, plan: InstallPlan, existing: dict[str, Any]) ->
     embed_detail = f"{plan.embed_backend} ({plan.ollama_embed_model if plan.embed_backend == 'ollama' else 'API'})"
     if plan.ollama_chat_model:
         embed_detail += f", chat: {plan.ollama_chat_model}"
+    sources_detail = ", ".join(plan.transcript_sources) if plan.transcript_sources is not None else "auto"
+    runner_detail = plan.consolidator_runner + (f" ({plan.consolidator_model})" if plan.consolidator_model else "")
+    host_cur = existing["consolidator_host"]
 
     rows = [
         ("Config file", item_badge(existing["config"], _abbrev_home(plan.config_file))),
         ("Private vault", item_badge(existing["vault"], _abbrev_home(plan.vault_dir))),
         ("Runtime state", item_badge(existing["state"], _abbrev_home(plan.state_dir))),
         ("Embeddings", f"{ui.green('current') if existing['config'] else ui.dim('default')}  {embed_detail}"),
+        ("Transcript sources", f"{ui.green('current') if existing['config'] else ui.dim('default')}  {sources_detail}"),
+        ("Consolidator runner", f"{ui.green('current') if existing['config'] else ui.dim('default')}  {runner_detail}"),
         ("MCP server", item_badge(existing["mcp"], _abbrev_home(plan.mcp_config_path), stale=existing["mcp_stale"])),
         ("Privacy rule", item_badge(existing["rule"], _abbrev_home(plan.privacy_rule_path))),
-        ("Sidecar daemon", item_badge(existing["sidecar"], _abbrev_home(plan.sidecar_config_path), stale=existing["sidecar_stale"])),
+        (
+            "Consolidator daemon",
+            item_badge(
+                host_cur != "none",
+                f"{host_cur} · {_consolidator_host_path(plan, host_cur)}" if host_cur != "none" else "not configured",
+                stale=existing["consolidator_stale"],
+            ),
+        ),
         (
             "Web console",
             item_badge(
@@ -775,27 +946,97 @@ def configure_interactive(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -
         plan.gemini_api_key = ui.prompt_text("GEMINI_API_KEY (stored chmod 600 in config.env)", secret=True)
 
     ui.write()
+    # Transcript Sources selection (show detected sources and let user unselect any)
+    detected_sources = env_info.get("detected_sources") or []
+    found_sources = [s for s in detected_sources if s.detected]
+    if found_sources:
+        ui.info("Detected Transcript Sources (press Enter to include, 'n' to exclude):")
+        chosen_sources: list[str] = []
+        current_selected = set(plan.transcript_sources) if plan.transcript_sources is not None else {s.source for s in found_sources}
+        for st in found_sources:
+            hint_parts = [f"{st.session_files} session(s) found"]
+            if st.notes:
+                hint_parts.extend(st.notes)
+            include = ui.prompt_bool(
+                f"Include {st.display_name} transcripts?",
+                default=(st.source in current_selected),
+                hint="; ".join(hint_parts),
+            )
+            if include:
+                chosen_sources.append(st.source)
+        # If user kept all detected sources unchanged and had auto before, preserve explicit list if any unselected
+        if len(chosen_sources) == len(found_sources) and plan.transcript_sources is None:
+            plan.transcript_sources = None
+        else:
+            plan.transcript_sources = chosen_sources
+            plan.overwrite_config = True
+
+    # Consolidation Runner selection
+    available_runners = env_info.get("available_runners") or {}
+    runner_options: list[tuple[str, str]] = [
+        ("auto", "Auto-detect first installed CLI (agentapi -> claude -> codex)"),
+    ]
+    for rname in transcript_sources.RUNNER_ORDER:
+        rpath = available_runners.get(rname)
+        status_note = f"installed ({_abbrev_home(rpath)})" if rpath else "not detected in PATH"
+        runner_options.append((rname, f"{transcript_sources.RUNNER_DISPLAY_NAMES[rname]} · {status_note}"))
+    runner_values = [v for v, _ in runner_options]
+    runner_default_idx = runner_values.index(plan.consolidator_runner) if plan.consolidator_runner in runner_values else 0
+    plan.consolidator_runner = ui.prompt_choice(
+        "Consolidation runner CLI",
+        runner_options,
+        default_idx=runner_default_idx,
+        default_label="current" if existing["config"] else "default",
+    )
+
+    # Optional History Lookback cap (only relevant when initializing fresh history)
+    if not (plan.state_dir / "watermark.json").exists():
+        cur_lb = "" if plan.history_lookback_days is None else str(plan.history_lookback_days)
+        lb_raw = ui.prompt_text(
+            "History lookback in days (blank = all history, 0 = start fresh)",
+            cur_lb,
+        )
+        if lb_raw.strip():
+            try:
+                plan.history_lookback_days = float(lb_raw.strip())
+            except ValueError:
+                pass
+        else:
+            plan.history_lookback_days = None
+
+    ui.write()
     plan.run_backfill = ui.prompt_bool(
-        "Refresh Tier-3 vector store (backfill; preserves existing watermark)"
+        "Refresh Tier-3 vector store (backfill; preserves existing session history)"
         if existing["vectors_db"]
-        else "Build initial Tier-3 vector store (backfill + watermark)",
+        else "Build initial Tier-3 vector store & initialize session history",
         default=bool(plan.embed_backend == "gemini" or env_info.get("ollama_running")),
     )
     plan.install_mcp = ui.prompt_bool(
         "Update personal-memory MCP server" if existing["mcp"] else "Register personal-memory MCP server",
-        default=True,
+        default=plan.install_mcp,
         hint=(f"current · {_abbrev_home(plan.mcp_config_path)}" if existing["mcp"] else _abbrev_home(plan.mcp_config_path)),
     )
     plan.install_privacy_rule = ui.prompt_bool(
         "Update global public-repo privacy rule" if existing["rule"] else "Install global public-repo privacy rule",
-        default=True,
+        default=plan.install_privacy_rule,
         hint=(f"current · {_abbrev_home(plan.privacy_rule_path)}" if existing["rule"] else _abbrev_home(plan.privacy_rule_path)),
     )
-    plan.install_sidecar = ui.prompt_bool(
-        "Update Antigravity consolidator sidecar" if existing["sidecar"] else "Install Antigravity consolidator sidecar",
-        default=True,
-        hint=(f"current · {_abbrev_home(plan.sidecar_config_path)}" if existing["sidecar"] else _abbrev_home(plan.sidecar_config_path)),
+
+    host_choices = [
+        ("sidecar", f"Antigravity sidecar ({_abbrev_home(plan.sidecar_config_path)})"),
+        ("launchd", "Standalone macOS launchd LaunchAgent (runs without Antigravity)"),
+        ("systemd", "Standalone Linux systemd user service (runs without Antigravity)"),
+        ("none", "Manual only (run scripts/memory-consolidator.py --once / --daemon yourself)"),
+    ]
+    cur_host = existing["consolidator_host"] if existing["consolidator_host"] != "none" else plan.consolidator_host
+    host_default_idx = {"sidecar": 0, "launchd": 1, "systemd": 2, "none": 3}.get(cur_host, 0)
+    plan.consolidator_host = ui.prompt_choice(
+        "Consolidator daemon host",
+        host_choices,
+        default_idx=host_default_idx,
+        default_label="current" if existing["consolidator_host"] != "none" else "default",
     )
+    plan.install_sidecar = plan.consolidator_host == "sidecar"
 
     web_choices = [
         ("none", "On-demand only (run scripts/memory_web.py --open when needed)"),
@@ -844,6 +1085,12 @@ def print_plan_summary(ui: UI, plan: InstallPlan) -> None:
             return f"{action}  {ui.dim(path)}" if path else action
         return ui.dim("skip")
 
+    sources_label = ", ".join(plan.transcript_sources) if plan.transcript_sources is not None else "auto (all detected)"
+    lookback_label = (
+        "all history"
+        if plan.history_lookback_days is None
+        else ("fresh start (0d)" if plan.history_lookback_days <= 0 else f"last {plan.history_lookback_days:g} days")
+    )
     rows = [
         ("Engine repo", ui.cyan(_abbrev_home(plan.engine_root))),
         ("Python", _abbrev_home(plan.python_bin)),
@@ -851,11 +1098,22 @@ def print_plan_summary(ui: UI, plan: InstallPlan) -> None:
         ("Private vault", path_status(plan.vault_dir, existing["vault"])),
         ("Runtime state", path_status(plan.state_dir, existing["state"])),
         ("Embeddings", f"{plan.embed_backend} ({plan.ollama_embed_model if plan.embed_backend == 'ollama' else 'API'})"),
+        ("Transcript sources", sources_label),
+        ("Runner / Lookback", f"{plan.consolidator_runner} · {lookback_label}"),
         ("", ""),
         ("Vector backfill", badge(plan.run_backfill, is_existing=existing["vectors_db"])),
         ("MCP server", badge(plan.install_mcp, _abbrev_home(plan.mcp_config_path), is_existing=existing["mcp"])),
         ("Privacy rule", badge(plan.install_privacy_rule, _abbrev_home(plan.privacy_rule_path), is_existing=existing["rule"])),
-        ("Sidecar daemon", badge(plan.install_sidecar, _abbrev_home(plan.sidecar_config_path), is_existing=existing["sidecar"])),
+        (
+            "Consolidator daemon",
+            badge(
+                plan.consolidator_host != "none",
+                f"{plan.consolidator_host} · {_consolidator_host_path(plan, plan.consolidator_host)}"
+                if plan.consolidator_host != "none"
+                else "",
+                is_existing=existing["consolidator_host"] == plan.consolidator_host and plan.consolidator_host != "none",
+            ),
+        ),
         (
             "Web console",
             badge(
@@ -1007,9 +1265,9 @@ def execute_install(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> dict
         wm_path = plan.state_dir / "watermark.json"
         if plan.dry_run:
             if wm_path.exists():
-                ui.skip("Would run Tier-3 backfill (preserving existing consolidator watermark)")
+                ui.skip("Would run Tier-3 backfill (preserving existing session checkpoints)")
             else:
-                ui.skip("Would run Tier-3 backfill & initialize consolidator watermark")
+                ui.skip("Would run Tier-3 backfill & initialize session history")
             results["backfill"] = "dry-run"
         else:
             sub_env = dict(os.environ)
@@ -1018,13 +1276,13 @@ def execute_install(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> dict
                 with ui.spinner("Building Tier-3 hybrid vector + FTS5 index (backfill)"):
                     _run_cmd([plan.python_bin, str(SCRIPTS_DIR / "memory_store.py"), "backfill"], env=sub_env)
                 if wm_path.exists():
-                    ui.skip("Consolidator watermark already exists (preserved)", _abbrev_home(wm_path))
+                    ui.skip("Session checkpoints already exist (preserved)", _abbrev_home(wm_path))
                 else:
-                    with ui.spinner("Initializing consolidator watermark"):
-                        _run_cmd(
-                            [plan.python_bin, str(SCRIPTS_DIR / "memory-consolidator.py"), "--init-watermark"],
-                            env=sub_env,
-                        )
+                    init_cmd = [plan.python_bin, str(SCRIPTS_DIR / "memory-consolidator.py"), "--init"]
+                    if plan.history_lookback_days is not None:
+                        init_cmd.extend(["--history-lookback-days", str(plan.history_lookback_days)])
+                    with ui.spinner("Initializing session history checkpoints"):
+                        _run_cmd(init_cmd, env=sub_env)
                 results["backfill"] = "ok"
             except subprocess.CalledProcessError as exc:
                 err_tail = (exc.stderr or exc.stdout or "").strip().splitlines()
@@ -1032,11 +1290,11 @@ def execute_install(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> dict
                 ui.info("You can run it later once Ollama is running: python3 scripts/memory_store.py backfill")
                 results["backfill"] = "deferred"
     else:
-        ui.skip("Tier-3 backfill & watermark init", "skipped")
+        ui.skip("Tier-3 backfill & session history init", "skipped")
         results["backfill"] = "skipped"
 
-    # Step 6: Antigravity integrations (MCP, Privacy Rule, Sidecar, optional SSH)
-    ui.section(6, 6, "Antigravity Integrations (MCP · Privacy Rule · Sidecar)")
+    # Step 6: Integrations (MCP, Privacy Rule, Consolidator Daemon, Web Console, optional SSH)
+    ui.section(6, 6, "Integrations (MCP · Privacy Rule · Consolidator Daemon)")
 
     # 6a. MCP Server
     if plan.install_mcp:
@@ -1080,8 +1338,8 @@ def execute_install(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> dict
         ui.skip("Global privacy rule", "skipped")
         results["rule"] = "skipped"
 
-    # 6c. Consolidator Sidecar
-    if plan.install_sidecar:
+    # 6c. Consolidator Daemon (Antigravity sidecar, macOS launchd, Linux systemd, or none)
+    if plan.consolidator_host == "sidecar":
         sidecar_path = plan.sidecar_config_path
         if plan.dry_run:
             ui.skip("Would install Antigravity consolidator sidecar", _abbrev_home(sidecar_path))
@@ -1090,9 +1348,51 @@ def execute_install(ui: UI, plan: InstallPlan, env_info: dict[str, Any]) -> dict
             sidecar_obj = build_sidecar_config(plan)
             _atomic_write_text(sidecar_path, json.dumps(sidecar_obj, indent=2) + "\n")
             ui.ok("Installed Antigravity consolidator sidecar", _abbrev_home(sidecar_path))
-            results["sidecar"] = "installed"
+            results["sidecar"] = "sidecar"
+    elif plan.consolidator_host == "launchd":
+        plist_path = plan.consolidator_launchd_plist_path
+        if plan.dry_run:
+            ui.skip("Would install consolidator launchd agent", _abbrev_home(plist_path))
+            results["sidecar"] = "dry-run"
+        else:
+            plist_path.parent.mkdir(parents=True, exist_ok=True)
+            plist_bytes = build_consolidator_launchd_plist(plan)
+            tmp = plist_path.with_name(plist_path.name + ".tmp")
+            tmp.write_bytes(plist_bytes)
+            tmp.replace(plist_path)
+            is_real_launch_dir = (
+                sys.platform == "darwin"
+                and plist_path.parent.resolve() == (Path.home() / "Library" / "LaunchAgents").resolve()
+                and shutil.which("launchctl") is not None
+            )
+            if is_real_launch_dir:
+                uid = os.getuid()
+                subprocess.run(["launchctl", "bootout", f"gui/{uid}/{plan.consolidator_launchd_label}"], capture_output=True)
+                subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], capture_output=True)
+            ui.ok("Installed consolidator launchd agent", _abbrev_home(plist_path))
+            results["sidecar"] = "launchd"
+    elif plan.consolidator_host == "systemd":
+        unit_path = plan.consolidator_systemd_service_path
+        if plan.dry_run:
+            ui.skip("Would install consolidator systemd user service", _abbrev_home(unit_path))
+            results["sidecar"] = "dry-run"
+        else:
+            _atomic_write_text(unit_path, build_consolidator_systemd_unit(plan))
+            is_real_systemd_dir = (
+                sys.platform.startswith("linux")
+                and unit_path.parent.resolve() == (Path.home() / ".config" / "systemd" / "user").resolve()
+                and shutil.which("systemctl") is not None
+            )
+            if is_real_systemd_dir:
+                subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+                subprocess.run(
+                    ["systemctl", "--user", "enable", "--now", "personal-memory-consolidator.service"],
+                    capture_output=True,
+                )
+            ui.ok("Installed consolidator systemd user service", _abbrev_home(unit_path))
+            results["sidecar"] = "systemd"
     else:
-        ui.skip("Antigravity consolidator sidecar", "skipped")
+        ui.skip("Consolidator background daemon", "skipped (manual via scripts/memory-consolidator.py)")
         results["sidecar"] = "skipped"
 
     # 6d. Optional Localhost Web Console (Sidecar or macOS launchd)
@@ -1180,7 +1480,62 @@ def run_doctor(ui: UI, plan: InstallPlan) -> int:
     db_path = plan.state_dir / "vectors.db"
     wm_path = plan.state_dir / "watermark.json"
     check("Vector store", db_path.exists(), _abbrev_home(db_path))
-    check("Watermark", wm_path.exists(), _abbrev_home(wm_path), warn_only=True)
+
+    # Session Checkpoints (v1/v2) + per-source breakdown
+    wm_detail = _abbrev_home(wm_path)
+    if wm_path.exists():
+        try:
+            raw_wm = json.loads(wm_path.read_text(encoding="utf-8"))
+            if isinstance(raw_wm, dict) and raw_wm.get("version") == 2 and isinstance(raw_wm.get("sessions"), dict):
+                sess_map = raw_wm["sessions"]
+            elif isinstance(raw_wm, dict) and isinstance(raw_wm.get("conversations"), dict):
+                sess_map = raw_wm["conversations"]
+            elif isinstance(raw_wm, dict):
+                sess_map = {k: v for k, v in raw_wm.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            else:
+                sess_map = {}
+            by_src: dict[str, int] = {}
+            for k in sess_map:
+                src, _ = transcript_sources.split_session_key(str(k))
+                by_src[src] = by_src.get(src, 0) + 1
+            if by_src:
+                parts = ", ".join(f"{transcript_sources.SOURCE_DISPLAY_NAMES.get(s, s)}: {c}" for s, c in sorted(by_src.items()))
+                wm_detail = f"{len(sess_map)} session(s) ({parts})"
+            else:
+                wm_detail = f"0 sessions ({_abbrev_home(wm_path)})"
+        except Exception:
+            wm_detail = f"unreadable ({_abbrev_home(wm_path)})"
+    check("Session checkpoints", wm_path.exists(), wm_detail, warn_only=True)
+
+    # Transcript Sources & Codex zstd readiness
+    src_statuses = transcript_sources.detect_sources(config_file=plan.config_file)
+    enabled_statuses = [s for s in src_statuses if s.enabled]
+    if enabled_statuses:
+        src_summary = ", ".join(
+            f"{s.display_name} ({s.session_files} on disk)" if s.detected else f"{s.display_name} (not found)"
+            for s in enabled_statuses
+        )
+        check("Transcript sources", True, src_summary)
+    else:
+        check("Transcript sources", False, "none enabled or detected", warn_only=True)
+
+    zstd_ok, zstd_detail = transcript_sources.zstd_support()
+    codex_status = next((s for s in src_statuses if s.source == "codex"), None)
+    if codex_status and (codex_status.enabled or codex_status.detected):
+        has_zst = any("compressed .jsonl.zst" in n for n in codex_status.notes)
+        check(
+            "Codex zstd support",
+            zstd_ok or not has_zst,
+            zstd_detail,
+            warn_only=True,
+        )
+
+    # Consolidation Runner
+    try:
+        runner_name, runner_path = transcript_sources.resolve_runner(config_file=plan.config_file)
+        check("Consolidator runner", True, f"{runner_name} ({_abbrev_home(runner_path)})")
+    except RuntimeError as exc:
+        check("Consolidator runner", False, str(exc), warn_only=True)
 
     # Ollama
     running, models = check_ollama_models()
@@ -1191,6 +1546,8 @@ def run_doctor(ui: UI, plan: InstallPlan) -> int:
         f"running, {plan.ollama_embed_model} ready" if (running and has_embed) else ("running, model missing" if running else "not reachable"),
         warn_only=plan.embed_backend != "ollama",
     )
+
+    antigravity_expected = plan.gemini_dir.exists() or plan.consolidator_host == "sidecar"
 
     # MCP
     mcp_ok = False
@@ -1208,14 +1565,14 @@ def run_doctor(ui: UI, plan: InstallPlan) -> int:
                 mcp_detail = "personal-memory entry missing"
         except json.JSONDecodeError:
             mcp_detail = "invalid JSON"
-    check("MCP server", mcp_ok, mcp_detail)
+    check("MCP server", mcp_ok, mcp_detail, warn_only=not antigravity_expected)
 
     # Privacy Rule
-    check("Privacy rule", plan.privacy_rule_path.exists(), _abbrev_home(plan.privacy_rule_path))
+    check("Privacy rule", plan.privacy_rule_path.exists(), _abbrev_home(plan.privacy_rule_path), warn_only=not antigravity_expected)
 
-    # Sidecar
+    # Consolidator Daemon (sidecar, launchd, or systemd)
     sc_ok = False
-    sc_detail = f"missing ({_abbrev_home(plan.sidecar_config_path)})"
+    sc_detail = "not configured"
     if plan.sidecar_config_path.exists():
         try:
             sc = json.loads(plan.sidecar_config_path.read_text(encoding="utf-8"))
@@ -1223,10 +1580,29 @@ def run_doctor(ui: UI, plan: InstallPlan) -> int:
             script_exists = any(Path(a).exists() for a in args if isinstance(a, str) and a.endswith("memory-consolidator.py"))
             cmd_exists = Path(str(sc.get("command", ""))).exists() or bool(shutil.which(str(sc.get("command", ""))))
             sc_ok = script_exists and cmd_exists
-            sc_detail = "configured & runnable" if sc_ok else "configured, but command or script path missing"
+            sc_detail = "sidecar configured & runnable" if sc_ok else "sidecar configured, but command or script path missing"
         except json.JSONDecodeError:
-            sc_detail = "invalid JSON"
-    check("Sidecar daemon", sc_ok, sc_detail)
+            sc_detail = "sidecar invalid JSON"
+    elif plan.consolidator_launchd_plist_path.exists():
+        try:
+            pl = plistlib.loads(plan.consolidator_launchd_plist_path.read_bytes())
+            args = pl.get("ProgramArguments") or []
+            script_exists = any(Path(a).exists() for a in args if isinstance(a, str) and a.endswith("memory-consolidator.py"))
+            cmd_exists = bool(args) and (Path(str(args[0])).exists() or bool(shutil.which(str(args[0]))))
+            sc_ok = script_exists and cmd_exists
+            sc_detail = "launchd agent configured & runnable" if sc_ok else "launchd agent script/command path missing"
+        except Exception:
+            sc_detail = "launchd plist unreadable"
+    elif plan.consolidator_systemd_service_path.exists():
+        try:
+            unit_txt = plan.consolidator_systemd_service_path.read_text(encoding="utf-8")
+            sc_ok = "memory-consolidator.py" in unit_txt
+            sc_detail = "systemd user service configured" if sc_ok else "systemd unit missing memory-consolidator.py"
+        except OSError:
+            sc_detail = "systemd unit unreadable"
+    else:
+        sc_detail = f"missing ({_abbrev_home(plan.sidecar_config_path)})"
+    check("Consolidator daemon", sc_ok, sc_detail)
 
     # Optional Web Console
     if plan.web_sidecar_config_path.exists():
@@ -1273,12 +1649,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--backend", choices=("ollama", "gemini"), default=None, help="Embedding backend")
     parser.add_argument("--embed-model", default=None, help="Ollama embedding model")
     parser.add_argument("--chat-model", default=None, help="Optional Ollama chat model for condensation")
+    parser.add_argument(
+        "--sources",
+        default=None,
+        help="Transcript sources: 'auto' or comma-separated subset of antigravity,claude-code,codex",
+    )
+    parser.add_argument(
+        "--runner",
+        choices=("auto", "agentapi", "claude", "codex"),
+        default=None,
+        help="Consolidation runner CLI (default: auto)",
+    )
+    parser.add_argument("--runner-model", default=None, help="Optional model override for the consolidation runner")
+    parser.add_argument(
+        "--history-lookback-days",
+        type=float,
+        default=None,
+        metavar="DAYS",
+        help="Cap initial history ingestion to the past DAYS (0 = start fresh; omit = ingest all history)",
+    )
+    parser.add_argument(
+        "--exclude-paths",
+        default=None,
+        help="Comma-separated directory prefixes or globs to exclude from consolidation",
+    )
     parser.add_argument("--overwrite-config", action="store_true", help="Overwrite existing config.env")
     parser.add_argument("--skip-ollama", action="store_true", help="Skip pulling Ollama model")
-    parser.add_argument("--skip-backfill", action="store_true", help="Skip Tier-3 vector backfill & watermark init")
+    parser.add_argument("--skip-backfill", action="store_true", help="Skip Tier-3 vector backfill & history init")
     parser.add_argument("--no-mcp", action="store_true", help="Skip MCP server registration")
     parser.add_argument("--no-rule", action="store_true", help="Skip global privacy rule installation")
-    parser.add_argument("--no-sidecar", action="store_true", help="Skip Antigravity sidecar installation")
+    parser.add_argument("--no-sidecar", action="store_true", help="Skip consolidator daemon installation")
+    parser.add_argument(
+        "--consolidator-host",
+        choices=("auto", "sidecar", "launchd", "systemd", "none"),
+        default="auto",
+        help="Host for consolidator daemon (default: auto -> sidecar if Antigravity installed, else launchd/systemd)",
+    )
     parser.add_argument(
         "--web-console",
         choices=("none", "sidecar", "launchd"),
@@ -1287,6 +1693,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--web-port", type=int, default=8787, help="Loopback port for web console (default: 8787)")
     parser.add_argument("--launch-agents-dir", default=None, help="Override macOS LaunchAgents directory")
+    parser.add_argument("--systemd-user-dir", default=None, help="Override Linux systemd user unit directory")
     parser.add_argument("--ssh-target", default="", help="Optional secondary machine SSH target (user@host)")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
     return parser.parse_args(argv)
@@ -1311,6 +1718,47 @@ def main(argv: list[str] | None = None) -> int:
     embed_model = args.embed_model or existing_cfg.get("OLLAMA_EMBED_MODEL") or "nomic-embed-text"
     chat_model = args.chat_model if args.chat_model is not None else existing_cfg.get("OLLAMA_CHAT_MODEL", "")
 
+    raw_sources = args.sources if args.sources is not None else existing_cfg.get("MEMORY_TRANSCRIPT_SOURCES", "")
+    parsed_sources: list[str] | None = None
+    if raw_sources.strip() and raw_sources.strip().lower() != "auto":
+        if raw_sources.strip().lower() in ("none", "off", "disabled"):
+            parsed_sources = []
+        else:
+            parsed_sources = [transcript_sources.normalize_source_name(s) for s in raw_sources.split(",") if s.strip()]
+
+    consolidator_runner = args.runner or existing_cfg.get("MEMORY_CONSOLIDATOR_RUNNER") or "auto"
+    consolidator_model = (
+        args.runner_model if args.runner_model is not None else existing_cfg.get("MEMORY_CONSOLIDATOR_MODEL", "")
+    )
+    exclude_paths = (
+        args.exclude_paths if args.exclude_paths is not None else existing_cfg.get("MEMORY_EXCLUDE_PATHS", "")
+    )
+
+    lookback_days = args.history_lookback_days
+    if lookback_days is None and existing_cfg.get("MEMORY_HISTORY_LOOKBACK_DAYS", "").strip():
+        try:
+            lookback_days = float(existing_cfg["MEMORY_HISTORY_LOOKBACK_DAYS"].strip())
+        except ValueError:
+            lookback_days = None
+
+    # Resolve consolidator daemon host
+    if args.consolidator_host != "auto":
+        resolved_host = args.consolidator_host
+    elif args.no_sidecar:
+        resolved_host = "none"
+    else:
+        has_antigravity = (
+            bool(args.gemini_dir)
+            or gemini_dir.exists()
+            or bool(transcript_sources.detect_runners().get("agentapi"))
+        )
+        if has_antigravity:
+            resolved_host = "sidecar"
+        elif sys.platform == "darwin":
+            resolved_host = "launchd"
+        else:
+            resolved_host = "systemd"
+
     plan = InstallPlan(
         engine_root=ENGINE_ROOT,
         python_bin=args.python_bin or detect_python_bin(),
@@ -1321,15 +1769,22 @@ def main(argv: list[str] | None = None) -> int:
         embed_backend=embed_backend,
         ollama_embed_model=embed_model,
         ollama_chat_model=chat_model,
+        transcript_sources=parsed_sources,
+        consolidator_runner=consolidator_runner,
+        consolidator_model=consolidator_model,
+        history_lookback_days=lookback_days,
+        exclude_paths=exclude_paths,
         overwrite_config=args.overwrite_config,
         install_ollama_model=not args.skip_ollama,
         run_backfill=not args.skip_backfill,
         install_mcp=not args.no_mcp,
         install_privacy_rule=not args.no_rule,
-        install_sidecar=not args.no_sidecar,
+        install_sidecar=(resolved_host == "sidecar"),
+        consolidator_host=resolved_host,
         web_console_mode=args.web_console,
         web_port=args.web_port,
         launch_agents_dir=Path(os.path.expandvars(args.launch_agents_dir)).expanduser() if args.launch_agents_dir else None,
+        systemd_user_dir=Path(os.path.expandvars(args.systemd_user_dir)).expanduser() if args.systemd_user_dir else None,
         ssh_target=args.ssh_target,
         dry_run=args.dry_run,
     )
@@ -1371,19 +1826,24 @@ def main(argv: list[str] | None = None) -> int:
         ("Vector DB", f"{ui.cyan(results.get('backfill', ''))}  {ui.dim(_abbrev_home(plan.state_dir / 'vectors.db'))}"),
         ("MCP server", f"{ui.green(results.get('mcp', ''))}  {ui.dim(_abbrev_home(plan.mcp_config_path))}"),
         ("Privacy rule", f"{ui.green(results.get('rule', ''))}  {ui.dim(_abbrev_home(plan.privacy_rule_path))}"),
-        ("Sidecar", f"{ui.green(results.get('sidecar', ''))}  {ui.dim(_abbrev_home(plan.sidecar_config_path))}"),
+        ("Consolidator", f"{ui.green(results.get('sidecar', ''))}  {ui.dim(_consolidator_host_path(plan, plan.consolidator_host))}"),
         ("Web console", f"{ui.cyan(results.get('web', ''))}  {ui.dim(f'http://127.0.0.1:{plan.web_port}/' if plan.web_console_mode != 'none' else 'python3 scripts/memory_web.py --open')}"),
     ]
     ui.panel("Installation Complete" if not plan.dry_run else "Dry Run Complete", summary_rows, border="green")
     ui.write()
     if not plan.dry_run:
         ui.info("Next steps:")
-        ui.info("  1. Restart Antigravity (or reload MCP/Sidecars) to activate personal-memory & the sidecar.")
+        if plan.consolidator_host == "sidecar":
+            ui.info("  1. Restart Antigravity (or reload MCP/Sidecars) to activate personal-memory & the sidecar.")
+        elif plan.consolidator_host in ("launchd", "systemd"):
+            ui.info(f"  1. Consolidator daemon installed via {plan.consolidator_host}; run `--once --drain` anytime to catch up backlog.")
+        else:
+            ui.info("  1. Run a consolidation sweep anytime: python3 scripts/memory-consolidator.py --once")
         if plan.web_console_mode != "none":
             ui.info(f"  2. Open http://127.0.0.1:{plan.web_port}/ for the localhost btop TUI web console.")
         else:
             ui.info("  2. Launch the localhost web console anytime: python3 scripts/memory_web.py --open")
-        ui.info("  3. Run ./install.py --doctor anytime to verify health & permissions.")
+        ui.info("  3. Run ./install.py --doctor anytime to verify sources, runner, and permissions.")
     ui.write()
     return 0
 

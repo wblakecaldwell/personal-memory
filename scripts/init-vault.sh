@@ -100,7 +100,7 @@ fi
 if [ "$SKIP_BACKFILL" -eq 0 ]; then
   echo "6. Building initial Tier-3 vector store in $STATE_DIR/vectors.db..."
   MEMORY_CONFIG_FILE="$CONFIG_FILE" "$PYTHON_BIN" "$ENGINE_ROOT/scripts/memory_store.py" backfill
-  MEMORY_CONFIG_FILE="$CONFIG_FILE" "$PYTHON_BIN" "$ENGINE_ROOT/scripts/memory-consolidator.py" --init-watermark >/dev/null
+  MEMORY_CONFIG_FILE="$CONFIG_FILE" "$PYTHON_BIN" "$ENGINE_ROOT/scripts/memory-consolidator.py" --init >/dev/null
 fi
 
 echo ""

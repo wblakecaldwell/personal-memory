@@ -32,7 +32,8 @@ Zero pip/npm dependencies (pure Python 3.12 stdlib + local Ollama `nomic-embed-t
 3. **Tier 3 — Hybrid Vector + FTS5 Store (`~/.local/state/private-memory-vault/vectors.db`):**
    - Local Ollama `nomic-embed-text` embeddings (no cloud API keys on disk) + SQLite FTS5 + recency decay parsed from `## YYYY-MM-DD` headings.
    - Exposed via stdio JSON-RPC 2.0 MCP server (`scripts/memory_mcp.py`: `memory_search`, `memory_add`, `memory_condense`, `memory_stats`).
-   - Automatically kept in sync with Tier 2 Markdown by `scripts/memory-consolidator.py` (4h transcript sweep + 15s Markdown watcher).
+   - Automatically kept in sync with Tier 2 Markdown by `scripts/memory-consolidator.py` (4h multi-source transcript sweep + 15s Markdown watcher).
+   - **Multi-Source Transcript Ingestion & Pluggable Runners:** Ingests top-level sessions from **Antigravity**, **Claude Code** (CLI + Claude Desktop Code tab), and **Codex** (CLI + Desktop app, including `.jsonl.zst`) chronologically with historical timestamps, via your choice of Consolidation Runner (`auto`: `agentapi` -> `claude` -> `codex`) hosted as an Antigravity sidecar or standalone `launchd`/`systemd` daemon.
 
 ## Quick Start
 
@@ -53,7 +54,7 @@ cd ~/Projects/personal-memory
 - Pulls Ollama `nomic-embed-text`, builds the initial Tier-3 vector store (`backfill`), and initializes the consolidator watermark.
 - Registers the `personal-memory` MCP server in `~/.gemini/config/mcp_config.json` (merging cleanly with existing servers).
 - Installs the global public-repo privacy rule in `~/.gemini/config/rules/memory_privacy.md`.
-- Installs the Antigravity consolidator sidecar in `~/.gemini/config/sidecars/memory-consolidator/sidecar.json` (4h transcript sweep + 15s Markdown watcher).
+- Detects installed **Transcript Sources** (Antigravity, Claude Code, Codex) so you can choose which to include, selects a **Consolidation Runner** (`auto` / `agentapi` / `claude` / `codex`), and installs the consolidator daemon (`sidecar`, macOS `launchd`, or Linux `systemd`).
 - Optionally installs the always-on localhost web console (`--web-console sidecar` for macOS/Linux or `--web-console launchd` on macOS, strictly bound to `127.0.0.1`).
 - Optionally configures private machine-to-machine Git-over-SSH sync.
 
@@ -61,9 +62,11 @@ Useful flags:
 ```bash
 ./install.py --dry-run                       # Preview every change without touching disk
 ./install.py --yes                           # Non-interactive install with defaults
+./install.py --yes --consolidator-host launchd --runner claude  # Antigravity-free macOS setup
+./install.py --yes --history-lookback-days 15                   # Cap initial history to last 15 days
 ./install.py --yes --web-console sidecar     # Also install always-on web console sidecar (127.0.0.1:8787)
 ./install.py --yes --web-console launchd     # Or as a macOS launchd LaunchAgent (survives reboots)
-./install.py --doctor                        # Verify vault, permissions, Ollama, MCP, rule, sidecar, and web console
+./install.py --doctor                        # Verify vault, sources, runner, zstd, Ollama, MCP, and web console
 ```
 
 ![Interactive installer setup](docs/screenshots/install-interactive.png)
@@ -97,8 +100,14 @@ If you run an always-on secondary machine (Linux or macOS — e.g., a home serve
 
 ## Running Tests
 
-The test suite uses only Python's standard library (`unittest`), runs completely offline in temporary directories, and never touches your live vault or Ollama:
+The default test suite uses only Python's standard library (`unittest`), runs completely offline in temporary directories, and never touches your live vault or Ollama:
 
 ```bash
 python3 -m unittest discover -s tests -v
+```
+
+To verify real local Consolidation Runners (`agentapi`, `claude`, `codex`) end-to-end against a disposable temporary vault and synthetic multi-date transcripts (never touching your live vault):
+
+```bash
+RUN_LOCAL_E2E=1 python3 -m unittest tests/test_local_e2e.py -v
 ```

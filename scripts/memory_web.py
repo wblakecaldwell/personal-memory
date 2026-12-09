@@ -47,6 +47,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import memory_config  # noqa: E402
 import memory_store  # noqa: E402
+import transcript_sources  # noqa: E402
 
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -111,19 +112,85 @@ def _git_info(vault_dir: Path) -> dict[str, Any]:
 
 
 def _read_watermark(watermark_path: Path) -> dict[str, Any]:
+    empty = {
+        "exists": False,
+        "version": 0,
+        "conversations": 0,
+        "sessions": 0,
+        "by_source": {},
+        "initialized_sources": [],
+        "updated_at": None,
+    }
     if not watermark_path.exists():
-        return {"exists": False, "conversations": 0, "updated_at": None}
+        return empty
     try:
         data = json.loads(watermark_path.read_text(encoding="utf-8"))
-        conv = data.get("conversations", {}) if isinstance(data, dict) else {}
         mtime = watermark_path.stat().st_mtime
+        updated_at = datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+        if not isinstance(data, dict):
+            return {**empty, "exists": True, "updated_at": updated_at}
+
+        version = 1
+        init_sources: list[str] = []
+        if data.get("version") == 2 and isinstance(data.get("sessions"), dict):
+            version = 2
+            sess_map = data["sessions"]
+            if isinstance(data.get("initialized_sources"), list):
+                init_sources = [str(s) for s in data["initialized_sources"]]
+        elif isinstance(data.get("conversations"), dict):
+            sess_map = data["conversations"]
+        else:
+            sess_map = {
+                k: v
+                for k, v in data.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+
+        by_source: dict[str, int] = {}
+        for k in sess_map:
+            src, _ = transcript_sources.split_session_key(str(k))
+            by_source[src] = by_source.get(src, 0) + 1
+
+        count = len(sess_map)
         return {
             "exists": True,
-            "conversations": len(conv) if isinstance(conv, dict) else 0,
-            "updated_at": datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+            "version": version,
+            "conversations": count,
+            "sessions": count,
+            "by_source": by_source,
+            "initialized_sources": init_sources or sorted(by_source.keys()),
+            "updated_at": updated_at,
         }
     except Exception:
-        return {"exists": True, "conversations": 0, "updated_at": None}
+        return {**empty, "exists": True}
+
+
+def _transcript_sources_telemetry(config_file: Path, wm_info: dict[str, Any]) -> dict[str, Any]:
+    statuses = transcript_sources.detect_sources(config_file=config_file)
+    by_source = wm_info.get("by_source") or {}
+    zstd_ok, zstd_detail = transcript_sources.zstd_support()
+    try:
+        runner_name, runner_path = transcript_sources.resolve_runner(config_file=config_file)
+        runner_info = {"available": True, "name": runner_name, "path": runner_path}
+    except RuntimeError as exc:
+        runner_info = {"available": False, "name": "none", "detail": str(exc)}
+
+    return {
+        "sources": [
+            {
+                "source": st.source,
+                "display_name": st.display_name,
+                "detected": st.detected,
+                "enabled": st.enabled,
+                "session_files": st.session_files,
+                "checkpointed": int(by_source.get(st.source, 0)),
+                "notes": st.notes,
+            }
+            for st in statuses
+        ],
+        "runner": runner_info,
+        "zstd": {"available": zstd_ok, "detail": zstd_detail},
+    }
 
 
 def _activity_14d(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -161,6 +228,7 @@ def build_overview(port: int) -> dict[str, Any]:
     open_loops = parse_open_loops(paths)
     open_count = sum(1 for item in open_loops if not item["done"])
 
+    wm_info = _read_watermark(paths.watermark_path)
     return {
         "stats": stats,
         "open_loops_open": open_count,
@@ -172,7 +240,8 @@ def build_overview(port: int) -> dict[str, Any]:
             "embedding_dim": embed_dim,
         },
         "git": _git_info(paths.vault_dir),
-        "watermark": _read_watermark(paths.watermark_path),
+        "watermark": wm_info,
+        "transcript_sources": _transcript_sources_telemetry(paths.config_file, wm_info),
         "activity_14d": activity,
         "guardrails": {
             "loopback_only": True,
@@ -1158,13 +1227,19 @@ async function loadOverview() {
   `;
 
   // Params
+  const wm = OVERVIEW.watermark || {};
+  const bySrc = wm.by_source || {};
+  const srcParts = Object.entries(bySrc).map(([k, v]) => `${k}:${v}`).join(" · ");
+  const tsInfo = OVERVIEW.transcript_sources || {};
+  const runnerName = (tsInfo.runner && tsInfo.runner.name) || "—";
   document.getElementById("params-panel").innerHTML = `
     <div class="kv"><span class="muted">BACKEND</span><span>${esc(s.backend)}</span></div>
     <div class="kv"><span class="muted">MODEL</span><span>${esc(s.embed_model)}</span></div>
     <div class="kv"><span class="muted">DEDUP_COS</span><span>${s.dedup_threshold}</span></div>
     <div class="kv"><span class="muted">CONDENSE_COS</span><span>${s.condense_threshold}</span></div>
     <div class="kv"><span class="muted">DB_PAGES</span><span>${db.page_count} x ${db.page_size}B</span></div>
-    <div class="kv"><span class="muted">WATERMARK</span><span>${OVERVIEW.watermark.conversations} conv</span></div>
+    <div class="kv"><span class="muted">SESSIONS</span><span>${wm.sessions ?? wm.conversations ?? 0}${srcParts ? ' (' + esc(srcParts) + ')' : ''}</span></div>
+    <div class="kv"><span class="muted">RUNNER</span><span>${esc(runnerName)}</span></div>
   `;
 
   showRawApi("overview");
@@ -1456,9 +1531,17 @@ function renderVaultBody() {
 function renderPipeline() {
   if (!OVERVIEW) return;
   const s = OVERVIEW.stats, g = OVERVIEW.git, db = OVERVIEW.db_meta;
+  const tsInfo = OVERVIEW.transcript_sources || {};
+  const srcs = tsInfo.sources || [];
+  const enabledSrcs = srcs.filter(x => x.enabled);
+  const srcSummary = enabledSrcs.map(x => `${x.display_name} (${x.checkpointed}/${x.session_files})`).join(" · ") || "none";
+  const runnerOk = tsInfo.runner && tsInfo.runner.available;
+  const runnerLabel = (tsInfo.runner && tsInfo.runner.name) || "none";
+  const zstdOk = tsInfo.zstd && tsInfo.zstd.available;
   document.getElementById("pipeline-stages").innerHTML = `
+    <div class="stage"><div class="${enabledSrcs.length ? 'ok' : 'warn'}">SOURCES · ${enabledSrcs.length}</div><div class="bold">Transcripts (${esc(runnerLabel)})</div><div class="muted">${esc(srcSummary)}${zstdOk ? ' · zstd ok' : ' · zstd off'}</div></div>
     <div class="stage"><div class="ok">STAGE 1 · OK</div><div class="bold">Tier 1 · AGENTS.md</div><div class="muted">Always-loaded hot rules</div></div>
-    <div class="stage"><div class="ok">STAGE 2 · OK</div><div class="bold">Tier 2 · Markdown</div><div class="muted">15s watcher · 4h sweep</div></div>
+    <div class="stage"><div class="ok">STAGE 2 · OK</div><div class="bold">Tier 2 · Markdown</div><div class="muted">15s watcher · 4h sweep${runnerOk ? '' : ' · no runner'}</div></div>
     <div class="stage"><div class="ok">STAGE 3 · OK</div><div class="bold">${esc(s.backend)} embed</div><div class="muted">${esc(s.embed_model)} (${db.embedding_dim}d)</div></div>
     <div class="stage"><div class="ok">STAGE 4 · ${db.journal_mode}</div><div class="bold">SQLite FTS5+Vec</div><div class="muted">${s.active_memories} active · ${s.db_size_kb} KB</div></div>
     <div class="stage"><div class="${g.remote ? 'ok' : 'muted'}">STAGE 5 · ${g.remote ? 'SSH' : 'LOCAL'}</div><div class="bold">Git Vault Sync</div><div class="muted">HEAD ${esc(g.head || 'none')}</div></div>
