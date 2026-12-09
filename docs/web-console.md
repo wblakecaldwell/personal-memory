@@ -26,13 +26,17 @@ To run the web console automatically in the background instead of on-demand, con
 
 | Shortcut | Action |
 | --- | --- |
-| `1` – `5` | Switch between `[1] CONSOLE`, `[2] VECTOR SPACE`, `[3] VAULT`, `[4] PIPELINE`, `[5] LOGS & SQL` |
+| `1` – `6` | Switch between `[1] CONSOLE`, `[2] LOOPS`, `[3] VECTOR SPACE`, `[4] VAULT`, `[5] PIPELINE`, `[6] LOGS & SQL` |
 | `/` | Jump to Console and focus the hybrid search input |
 | `r` | Trigger an on-demand Tier-3 Markdown backfill |
 | `t` | Toggle dark / light TUI theme |
+| `j` / `k` (or `↓` / `↑`) | *(In `[2] LOOPS`)* Move selection through visible open loops |
+| `y` / `n` / `s` | *(In `[2] LOOPS`, on `needs_confirm`)* Confirm closed (`y`), keep open (`n`), or snooze (`s`) |
+| `u` | *(In `[2] LOOPS`, on closed item)* Undo closure (`[x]` -> `[ ]` and disable auto-close probe) |
 
 You can also deep-link directly to any tab or search query:
 - `http://127.0.0.1:8765/?q=sqlite+WAL`
+- `http://127.0.0.1:8765/?tab=loops`
 - `http://127.0.0.1:8765/?tab=vectors&node=1`
 - `http://127.0.0.1:8765/?tab=vault`
 
@@ -40,7 +44,7 @@ You can also deep-link directly to any tab or search query:
 
 - **Loopback only**: hardcoded `127.0.0.1` bind — never listens on LAN or `0.0.0.0`.
 - **Strict `Host` header check**: rejects non-loopback `Host` headers to prevent DNS rebinding.
-- **Per-session CSRF token**: required on all mutating `POST` endpoints (`/api/open-loops/toggle`, `/api/backfill`).
+- **Per-session CSRF token**: required on all mutating `POST` endpoints (`/api/open-loops/toggle`, `/api/backfill`, `/api/loops/sweep`, `/api/loops/resolve`, `/api/loops/review-session`).
 - **Vault-relative path validation**: blocks path traversal (`..`) and `.git/` reads in the Vault browser.
 
 ---
@@ -53,25 +57,31 @@ Displays active/archived memory atom counts, `vectors.db` size, open loops, embe
 
 ![Web Console overview and hybrid search](screenshots/web-console.png)
 
-### `[2] VECTOR SPACE` — 2D PCA & Exact 768D Neighbors
+### `[2] LOOPS` — Open-Loop Closure Command Center
+
+Dedicated triage dashboard for **Open Loops** backed by `scripts/loop_evaluator.py` (see [docs/open-loops.md](open-loops.md)):
+- Highlights **Auto-Closed** wins from the last 7 days (with one-click **Undo** via `u`) and surfaces **Suggested Closures** (`needs_confirm`) with confidence percentages, probe traces, and evidence details.
+- Displays a 7-day closure velocity sparkline, status filter pills (`ALL`, `CONFIRM`, `AUTO-CLOSED`, `OPEN`, `SNOOZED`, `DONE`), an on-demand **RUN SWEEP** button (`POST /api/loops/sweep`), and keyboard-driven triage (`j`/`k`, `y`, `n`, `s`, `u`).
+
+### `[3] VECTOR SPACE` — 2D PCA & Exact 768D Neighbors
 
 Projects your high-dimensional embeddings into an interactive 2D PCA scatter plot with adjustable cosine edge thresholds and live query plotting. Clicking any node opens the **Atom Inspector** on the right with its exact full-dimensional (`768D`) nearest neighbors and cosine similarities.
 
 ![2D PCA vector space](screenshots/web-vectors.png)
 
-### `[3] VAULT` — Markdown Browser & Reader
+### `[4] VAULT` — Markdown Browser & Reader
 
 Browse your Tier-1 `AGENTS.md` and Tier-2 `memory/*.md` files (including `memory/briefs/`) with rendered Markdown (`READ`) or plain source (`RAW`) views, file sizes, and modification timestamps.
 
 ![Vault Markdown browser](screenshots/web-vault.png)
 
-### `[4] PIPELINE` — 3-Tier Telemetry & Ingest Histogram
+### `[5] PIPELINE` — 3-Tier Telemetry, Multi-Source Status & Ingest Histogram
 
-Shows the live status of all 5 pipeline stages (Tier 1 `AGENTS.md` → Tier 2 Markdown watcher → Ollama embeddings → SQLite FTS5+Vec WAL → Git Vault SSH Sync), a 14-day ingest histogram, and an inspector for raw `/api/overview` and `/api/search` JSON payloads.
+Shows the live status of all 5 pipeline stages (Tier 1 `AGENTS.md` → Tier 2 Markdown watcher → Ollama embeddings → SQLite FTS5+Vec WAL → Git Vault SSH Sync), per-source transcript ingestion telemetry (Antigravity, Claude Code, Codex session counts, active runner, and `zstd` status), a 14-day ingest histogram, and an inspector for raw `/api/overview` and `/api/search` JSON payloads.
 
 ![3-tier pipeline telemetry](screenshots/web-pipeline.png)
 
-### `[5] LOGS & SQL` — Live SQLite Table & Daemon Logs
+### `[6] LOGS & SQL` — Live SQLite Table & Daemon Logs
 
 Inspect active or archived rows directly from `vectors.db` (`memories` table with merge counts, access counts, topics, and timestamps) alongside live tails of daemon logs from `~/.local/state/private-memory-vault/logs/`.
 

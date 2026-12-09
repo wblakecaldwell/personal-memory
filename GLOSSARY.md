@@ -1,21 +1,49 @@
 # Personal Memory
 
-A local-first memory system that distills conversations into durable notes, tracks unfinished commitments, and verifies when those commitments are complete.
+A local-first personal memory system that distills durable knowledge from AI agent sessions into a private Markdown vault, tracks unfinished commitments, and verifies when those commitments are complete.
 
 ## Language
 
+### Core Storage
+
 **Memory Vault**:
-The private, human-readable collection of durable notes, logs, and **Open Loops** that serves as the source of truth.
+The private, human-readable collection of durable notes, logs, and **Open Loops** (`~/.local/share/private-memory-vault/`) that serves as the source of truth.
 _Avoid_: Memory repo, knowledge base, notes folder
 
 **Runtime State**:
-Machine-local, unversioned operational data derived from the **Memory Vault**, including search indexes, evaluation history, and **Deterministic Probe** results.
+Machine-local, unversioned operational data derived from the **Memory Vault** (`~/.local/state/private-memory-vault/`), including search indexes (`vectors.db`), **Session Checkpoints** (`watermark.json`), evaluation history, and **Deterministic Probe** results.
 _Avoid_: Cache, scratch DB, metadata store
+
+### Transcript Ingestion & Consolidation
+
+**Transcript Source**:
+An AI tool whose local interaction logs are ingested into personal memory (Antigravity, Claude Code, or Codex).
+_Avoid_: Provider, client, backend, source
+
+**Session**:
+A single top-level, user-initiated interaction log recorded by a **Transcript Source**.
+_Avoid_: Conversation, chat, thread, rollout
+
+**Session Key**:
+A globally unique, source-namespaced identifier (`<source>:<id>`) for a **Session** across all **Transcript Sources**.
+_Avoid_: Conversation ID, conv_id, thread ID
+
+**Session Checkpoint**:
+The persisted high-water progress marker for a **Session** in `watermark.json`, recording the furthest point already processed by consolidation.
+_Avoid_: Watermark, offset, cursor
+
+**History Lookback**:
+An optional window in days (`MEMORY_HISTORY_LOOKBACK_DAYS`) that caps how far back past **Sessions** are ingested when a **Transcript Source** is first initialized; when unset, all available history is eligible.
+_Avoid_: Backfill window, seed days, watermark days
+
+**Consolidation Runner**:
+A non-interactive AI agent CLI invoked to distill new **Session** deltas into the **Memory Vault** (`agentapi`, `claude`, or `codex`).
+_Avoid_: Dispatcher, LLM backend, sidecar
 
 ### Open-Loop Evaluation
 
 **Open Loop**:
-An unfinished task, commitment, or follow-up tracked in the **Memory Vault** until it is resolved.
+An unfinished task, commitment, or follow-up tracked in `memory/open-loops.md` inside the **Memory Vault** until it is resolved.
 _Avoid_: Todo, ticket, action item, task
 
 **Sweep**:

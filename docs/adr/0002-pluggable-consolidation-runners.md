@@ -10,4 +10,5 @@ To avoid locking `personal-memory` to an Antigravity installation, consolidation
 ## Consequences
 
 - `claude` runs with `--no-session-persistence --permission-mode acceptEdits --allowedTools "Read,Edit,Write,Glob,Grep"` (no Bash access) and `codex` runs with `exec --ephemeral -C <vault_dir> -s workspace-write`, preventing both unintended shell execution and self-ingested consolidation transcripts.
+- In `auto` mode during execution (`require_env=True`), `agentapi` is selected only when `ANTIGRAVITY_LS_ADDRESS` is present in the environment; standalone shells, `launchd`, and `systemd` automatically fall back to `claude` or `codex`.
 - Consolidation can run standalone via macOS `launchd` or Linux `systemd` when Antigravity's sidecar host is unavailable or undesired.

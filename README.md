@@ -27,13 +27,14 @@ Zero pip/npm dependencies (pure Python 3.12 stdlib + local Ollama `nomic-embed-t
    - `memory/log.md` — reverse-chronological dated milestones (`## YYYY-MM-DD`, merged with `merge=union`)
    - `memory/projects.md` — active projects, stacks, and status
    - `memory/interests.md` — active topics and already-seen items
-   - `memory/open-loops.md` — active TODOs (`- [x]` items are skipped and removed items are auto-archived in Tier 3)
+   - `memory/open-loops.md` — active **Open Loops** (`- [x]` items are checked off in place, preserved for celebration/Undo, and skipped during semantic indexing)
    - `memory/briefs/` — digests written by proactive scheduled agents
-3. **Tier 3 — Hybrid Vector + FTS5 Store (`~/.local/state/private-memory-vault/vectors.db`):**
+3. **Tier 3 — Hybrid Vector + FTS5 Store & Open-Loop Evaluator (`~/.local/state/private-memory-vault/vectors.db`):**
    - Local Ollama `nomic-embed-text` embeddings (no cloud API keys on disk) + SQLite FTS5 + recency decay parsed from `## YYYY-MM-DD` headings.
-   - Exposed via stdio JSON-RPC 2.0 MCP server (`scripts/memory_mcp.py`: `memory_search`, `memory_add`, `memory_condense`, `memory_stats`).
-   - Automatically kept in sync with Tier 2 Markdown by `scripts/memory-consolidator.py` (4h multi-source transcript sweep + 15s Markdown watcher).
-   - **Multi-Source Transcript Ingestion & Pluggable Runners:** Ingests top-level sessions from **Antigravity**, **Claude Code** (CLI + Claude Desktop Code tab), and **Codex** (CLI + Desktop app, including `.jsonl.zst`) chronologically with historical timestamps, via your choice of Consolidation Runner (`auto`: `agentapi` -> `claude` -> `codex`) hosted as an Antigravity sidecar or standalone `launchd`/`systemd` daemon.
+   - Exposed via stdio JSON-RPC 2.0 MCP server (`scripts/memory_mcp.py`, 9 tools: `memory_search`, `memory_add`, `memory_condense`, `memory_stats`, plus `loops_list`, `loops_resolve`, `loops_suggest_close`, `loops_split`, `loops_evaluate`).
+   - Automatically kept in sync with Tier 2 Markdown by `scripts/memory-consolidator.py` (4h multi-source transcript sweep + open-loop evaluation sweep + 15s Markdown watcher).
+   - **Multi-Source Transcript Ingestion & Pluggable Runners:** Ingests top-level sessions from **Antigravity**, **Claude Code** (CLI + Claude Desktop Code tab), and **Codex** (CLI + Desktop app, including `.jsonl.zst`) chronologically with historical timestamps, via your choice of Consolidation Runner (`auto`: `agentapi` -> `claude` -> `codex`, automatically falling back from `agentapi` when `ANTIGRAVITY_LS_ADDRESS` is unset) hosted as an Antigravity sidecar or standalone `launchd`/`systemd` daemon. See **[docs/transcript-ingestion.md](docs/transcript-ingestion.md)**.
+   - **Open-Loop Closure Evaluation & Review:** Read-only **Deterministic Probes** with **Baseline Snapshots** safely auto-close verified filesystem/Git loops, heuristic vault signals surface **Suggested Closures** for confirmation, and an interactive `/review-open-loops` skill + vault-scoped `SessionStart` hook (`scripts/loops_session_hook.py`) guide triage without leaking private loops into public repos. See **[docs/open-loops.md](docs/open-loops.md)**.
 
 ## Quick Start
 
@@ -53,7 +54,7 @@ cd ~/Projects/personal-memory
 - Seeds starter Markdown templates and installs the GitHub-blocking `pre-push` hook.
 - Pulls Ollama `nomic-embed-text`, builds the initial Tier-3 vector store (`backfill`), and initializes the consolidator watermark.
 - Registers the `personal-memory` MCP server in `~/.gemini/config/mcp_config.json` (merging cleanly with existing servers).
-- Installs the global public-repo privacy rule in `~/.gemini/config/rules/memory_privacy.md`.
+- Installs the global public-repo privacy rule (`~/.gemini/config/rules/memory_privacy.md`), the `/review-open-loops` skill (`~/.gemini/config/skills/review-open-loops/SKILL.md`), and the vault-scoped `SessionStart` hook (`~/.local/share/private-memory-vault/.agents/hooks.json`).
 - Detects installed **Transcript Sources** (Antigravity, Claude Code, Codex) so you can choose which to include, selects a **Consolidation Runner** (`auto` / `agentapi` / `claude` / `codex`), and installs the consolidator daemon (`sidecar`, macOS `launchd`, or Linux `systemd`).
 - Optionally installs the always-on localhost web console (`--web-console sidecar` for macOS/Linux or `--web-console launchd` on macOS, strictly bound to `127.0.0.1`).
 - Optionally configures private machine-to-machine Git-over-SSH sync.
@@ -85,7 +86,20 @@ python3 scripts/memory_web.py --stop          # Stop any running web console ins
 
 ![Web Console overview and hybrid search](docs/screenshots/web-console.png)
 
-> See **[docs/web-console.md](docs/web-console.md)** for a full walkthrough of all 5 tabs (Console, Vector Space, Vault, Pipeline, Logs & SQL), keyboard shortcuts, and security guardrails.
+> See **[docs/web-console.md](docs/web-console.md)** for a full walkthrough of all 6 tabs (Console, Open Loops, Vector Space, Vault, Pipeline, Logs & SQL), keyboard shortcuts, and security guardrails.
+
+## Documentation & Architecture Specs
+
+- **[docs/transcript-ingestion.md](docs/transcript-ingestion.md)** — Multi-source transcript adapters (Antigravity, Claude Code, Codex), v2 Session Checkpoints, History Lookback, pluggable least-privilege runners, and CLI flags.
+- **[docs/open-loops.md](docs/open-loops.md)** — Open-Loop Closure Evaluator, Deterministic Probes & Baseline Snapshots, 9 MCP tools, `/review-open-loops` skill, and vault-scoped `SessionStart` hook.
+- **[docs/installer.md](docs/installer.md)** — Interactive installer walkthrough, re-run behavior, CLI flags, and `--doctor` health checks.
+- **[docs/web-console.md](docs/web-console.md)** — 6-tab localhost btop TUI dashboard, keyboard shortcuts, and CSRF/loopback guardrails.
+- **[GLOSSARY.md](GLOSSARY.md)** — Shared domain vocabulary across storage, transcript ingestion, and open-loop evaluation.
+- **Architecture Decision Records (`docs/adr/`):**
+  - [0001 — Watermark v2 Schema](docs/adr/0001-watermark-v2-schema.md)
+  - [0002 — Pluggable Consolidation Runners](docs/adr/0002-pluggable-consolidation-runners.md)
+  - [0003 — Split Open-Loops Markdown from Evaluation State](docs/adr/0003-split-open-loops-markdown-from-eval-state.md)
+  - [0004 — Vault-Scoped Session Hooks and Baseline-Snapshot Probes](docs/adr/0004-vault-scoped-hooks-and-baseline-probes.md)
 
 ## Optional: Private Machine-to-Machine Sync Over SSH (No Cloud / No GitHub)
 
@@ -110,4 +124,10 @@ To verify real local Consolidation Runners (`agentapi`, `claude`, `codex`) end-t
 
 ```bash
 RUN_LOCAL_E2E=1 python3 -m unittest tests/test_local_e2e.py -v
+```
+
+To run the Playwright browser E2E suite (all 6 Web Console tabs, Open-Loop triage, and MCP integration — also enforced in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+
+```bash
+cd tests/e2e && npm install && npx playwright install chromium && npm test
 ```

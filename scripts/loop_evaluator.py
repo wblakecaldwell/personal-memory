@@ -2,7 +2,7 @@
 """
 Scheduled & On-Demand Open-Loop Closure Evaluator for personal-memory.
 
-Architecture (see GLOSSARY.md and docs/adr/0001 & 0002):
+Architecture (see GLOSSARY.md and docs/adr/0003 & 0004):
 - Tier 2 (memory/open-loops.md): Clean Markdown checkboxes (- [ ] / - [x]).
   Closed items are marked [x] in place and never auto-deleted.
 - Tier 3 (MEMORY_STATE/vectors.db): Stores loop evaluation state, read-only
