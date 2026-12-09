@@ -387,4 +387,68 @@ test.describe("personal-memory Web Console + Open-Loop Evaluator + MCP E2E", () 
 
     expect(consoleErrors).toEqual([]);
   });
+
+  test("Tab persistence across page reload (URL + localStorage) and full-height [6] LOGS & SQL", async ({ page }) => {
+    const consoleErrors = [];
+    page.on("pageerror", (e) => consoleErrors.push(e.message));
+
+    await page.setViewportSize({ width: 1360, height: 900 });
+    await page.goto(srv.info.url);
+
+    // Every non-console tab persists across page.reload() via ?tab= and localStorage
+    for (const tab of ["loops", "vectors", "vault", "pipeline", "logs"]) {
+      await page.click(`#t-${tab}`);
+      await expect(page.locator(`#view-${tab}`)).toBeVisible();
+      expect(new URL(page.url()).searchParams.get("tab")).toBe(tab);
+
+      await page.reload();
+      await expect(page.locator(`#view-${tab}`)).toBeVisible();
+      await expect(page.locator(`#t-${tab}`)).toHaveClass(/active/);
+    }
+
+    // Navigating to bare "/" restores last active tab ("logs") from localStorage
+    await page.goto(srv.info.url);
+    await expect(page.locator("#view-logs")).toBeVisible();
+    await expect(page.locator("#t-logs")).toHaveClass(/active/);
+
+    // Verify [6] LOGS & SQL fills the viewport vertically instead of a short 300px box
+    await expect(page.locator(".wrap")).toHaveClass(/wide-logs/);
+    const logsViewBox = await page.locator("#view-logs").boundingBox();
+    const sqlScrollBox = await page.locator("#sql-scroll").boundingBox();
+    const logsFilesBox = await page.locator("#logs-files-pane").boundingBox();
+    expect(logsViewBox && logsViewBox.height >= 700).toBeTruthy();
+    expect(sqlScrollBox && sqlScrollBox.height >= 360).toBeTruthy();
+    expect(logsFilesBox && logsFilesBox.height >= 200).toBeTruthy();
+
+    // SQL FULL mode expands SQL table to fill nearly the entire Logs & SQL workspace and persists across reload
+    await page.click("#lm-sql");
+    await expect(page.locator("#logs-files-pane")).toBeHidden();
+    const sqlFullBox = await page.locator("#sql-scroll").boundingBox();
+    expect(sqlFullBox && sqlFullBox.height >= 650).toBeTruthy();
+
+    await page.reload();
+    await expect(page.locator("#view-logs")).toBeVisible();
+    await expect(page.locator("#logs-files-pane")).toBeHidden();
+
+    // LOGS FULL mode expands State Logs pane to fill the full height
+    await page.click("#lm-logs");
+    await expect(page.locator("#logs-sql-pane")).toBeHidden();
+    const logsFullBox = await page.locator("#logs-files-pane").boundingBox();
+    expect(logsFullBox && logsFullBox.height >= 700).toBeTruthy();
+
+    // Restore SPLIT mode
+    await page.click("#lm-logs-restore");
+    await expect(page.locator("#logs-sql-pane")).toBeVisible();
+    await expect(page.locator("#logs-files-pane")).toBeVisible();
+
+    // Switching back to [1] CONSOLE clears ?tab= and stays on Console after reload
+    await page.click("#t-console");
+    await expect(page.locator("#view-console")).toBeVisible();
+    expect(new URL(page.url()).searchParams.get("tab")).toBeNull();
+    await page.reload();
+    await expect(page.locator("#view-console")).toBeVisible();
+    await expect(page.locator("#t-console")).toHaveClass(/active/);
+
+    expect(consoleErrors).toEqual([]);
+  });
 });

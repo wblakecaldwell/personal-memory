@@ -89,6 +89,6 @@ Shows the live status of all 5 pipeline stages (Tier 1 `AGENTS.md` → Tier 2 Ma
 
 ### `[6] LOGS & SQL` — Live SQLite Table & Daemon Logs
 
-Inspect active or archived rows directly from `vectors.db` (`memories` table with merge counts, access counts, topics, and timestamps) alongside live tails of daemon logs from `~/.local/state/private-memory-vault/logs/`.
+Full-viewport workspace with a draggable vertical splitter and `SPLIT` / `SQL FULL` / `LOGS FULL` view toggles to inspect active or archived rows directly from `vectors.db` (`memories` table with sticky headers, merge counts, access counts, topics, and timestamps) alongside live tails of daemon logs from `~/.local/state/private-memory-vault/logs/`. Tab selection and Logs view mode persist automatically across page reloads.
 
 ![SQLite table and daemon logs](screenshots/web-logs.png)

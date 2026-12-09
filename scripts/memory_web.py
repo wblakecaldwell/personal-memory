@@ -847,7 +847,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-size: 12px; line-height: 1.45;
   }
   .wrap { max-width: 1280px; margin: 0 auto; padding: 12px 14px 36px; display: flex; flex-direction: column; gap: 10px; transition: max-width 0.15s ease; }
-  .wrap.wide-vectors { max-width: min(1760px, 98vw); }
+  .wrap.wide-vectors, .wrap.wide-logs { max-width: min(1760px, 98vw); }
   .box { background: var(--panel); border: 1px solid var(--border); }
   .box-hd {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
@@ -1004,6 +1004,42 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     width: 100%; height: clamp(460px, calc(100vh - 225px), 680px);
     display: block; background: var(--panel2); border: 1px solid var(--border); cursor: crosshair;
   }
+  .logs-layout {
+    display: flex; flex-direction: column; gap: 0;
+    height: calc(100vh - 118px); min-height: 560px;
+  }
+  .logs-sql-pane {
+    flex: 0 0 var(--logs-split, 62%); min-height: 180px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .logs-sql-scroll { flex: 1; min-height: 0; overflow: auto; }
+  .logs-sql-scroll thead th { position: sticky; top: 0; z-index: 2; }
+  .logs-splitter {
+    height: 10px; flex: 0 0 10px; cursor: row-resize;
+    display: flex; align-items: center; justify-content: center; user-select: none;
+  }
+  .logs-splitter::after {
+    content: ""; height: 2px; width: 64px; background: var(--border); border-radius: 1px;
+    transition: background 0.15s, width 0.15s;
+  }
+  .logs-splitter:hover::after, .logs-splitter.dragging::after { background: var(--primary); width: 128px; }
+  .logs-files-pane {
+    flex: 1 1 38%; min-height: 160px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .logs-files-body {
+    flex: 1; min-height: 0; overflow: auto;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .log-file-block { display: flex; flex-direction: column; flex: 1; min-height: 160px; }
+  .log-file-pre {
+    flex: 1; min-height: 140px; padding: 8px 10px;
+    background: var(--panel2); border: 1px solid var(--border); overflow: auto;
+  }
+  .logs-layout.mode-sql .logs-sql-pane { flex: 1 1 100%; }
+  .logs-layout.mode-sql .logs-splitter, .logs-layout.mode-sql .logs-files-pane { display: none; }
+  .logs-layout.mode-logs .logs-sql-pane, .logs-layout.mode-logs .logs-splitter { display: none; }
+  .logs-layout.mode-logs .logs-files-pane { flex: 1 1 100%; }
   @media (max-width: 1020px) {
     .vec-layout { flex-direction: column; gap: 10px; }
     .vec-map-pane { position: static; width: 100%; flex: none; min-width: 0; }
@@ -1223,12 +1259,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 5: LOGS & SQL -->
-  <section id="view-logs" class="hidden grid" style="gap:10px;">
-    <div class="box">
+  <!-- TAB 6: LOGS & SQL -->
+  <section id="view-logs" class="hidden logs-layout">
+    <div class="box logs-sql-pane" id="logs-sql-pane">
       <div class="box-hd">
-        <span class="box-title">├─[ SQLITE_TABLE // memories ]</span>
         <div class="row">
+          <span class="box-title">├─[ SQLITE_TABLE // memories ]</span>
+          <span id="sql-count" class="muted"></span>
+        </div>
+        <div class="row">
+          <button id="lm-split" class="active" onclick="setLogsMode('split')">SPLIT</button>
+          <button id="lm-sql" onclick="setLogsMode('sql')">SQL FULL</button>
+          <button id="lm-logs" onclick="setLogsMode('logs')">LOGS FULL</button>
           <select id="sql-archived" onchange="loadSqlTable()">
             <option value="0">archived = 0 (active)</option>
             <option value="1">archived = 1 (archived)</option>
@@ -1236,16 +1278,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button onclick="loadSqlTable()">REFRESH</button>
         </div>
       </div>
-      <div class="scroll-x" style="max-height:300px; overflow:auto;">
+      <div class="scroll-x logs-sql-scroll" id="sql-scroll">
         <table>
           <thead><tr><th>ID</th><th>TOPIC</th><th>SOURCE</th><th>UPDATED</th><th>MRG</th><th>ACC</th><th>TEXT</th></tr></thead>
           <tbody id="sql-tbody"></tbody>
         </table>
       </div>
     </div>
-    <div class="box">
-      <div class="box-hd"><span class="box-title">├─[ STATE_LOGS ]</span><span id="logs-dir" class="muted"></span></div>
-      <div class="box-body" id="logs-body"></div>
+
+    <div class="logs-splitter" id="logs-splitter" title="Drag to resize SQL table vs. daemon logs"></div>
+
+    <div class="box logs-files-pane" id="logs-files-pane">
+      <div class="box-hd">
+        <div class="row">
+          <span class="box-title">├─[ STATE_LOGS ]</span>
+          <span id="logs-dir" class="muted"></span>
+        </div>
+        <div class="row">
+          <button id="lm-logs-restore" class="hidden" onclick="setLogsMode('split')">SPLIT VIEW</button>
+          <button onclick="loadLogs()">REFRESH</button>
+        </div>
+      </div>
+      <div class="box-body logs-files-body" id="logs-body"></div>
     </div>
   </section>
 
@@ -1304,14 +1358,31 @@ async function api(url, opts = {}) {
   return data;
 }
 
-function setTab(name) {
+const VALID_TABS = ["console", "loops", "vectors", "vault", "pipeline", "logs"];
+let LOGS_MODE = "split";
+
+function setTab(name, opts = {}) {
+  if (!VALID_TABS.includes(name)) name = "console";
   ACTIVE_TAB = name;
-  ["console","loops","vectors","vault","pipeline","logs"].forEach(t => {
+  VALID_TABS.forEach(t => {
     document.getElementById("view-" + t).classList.toggle("hidden", t !== name);
     document.getElementById("t-" + t).classList.toggle("active", t === name);
   });
   const wrap = document.querySelector(".wrap");
-  if (wrap) wrap.classList.toggle("wide-vectors", name === "vectors");
+  if (wrap) {
+    wrap.classList.toggle("wide-vectors", name === "vectors");
+    wrap.classList.toggle("wide-logs", name === "logs");
+  }
+  if (opts.persist !== false) {
+    try { localStorage.setItem("pm_active_tab", name); } catch {}
+    try {
+      const url = new URL(window.location.href);
+      if (name === "console") url.searchParams.delete("tab");
+      else url.searchParams.set("tab", name);
+      if (name !== "vectors") url.searchParams.delete("node");
+      window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+    } catch {}
+  }
   if (name === "loops") loadLoopsDashboard();
   if (name === "vectors") {
     if (!VEC_DATA) loadVectorSpace();
@@ -2207,10 +2278,56 @@ function showRawApi(which) {
 }
 
 // LOGS & SQL
+function setLogsMode(mode) {
+  if (!["split", "sql", "logs"].includes(mode)) mode = "split";
+  LOGS_MODE = mode;
+  const view = document.getElementById("view-logs");
+  if (view) {
+    view.classList.toggle("mode-sql", mode === "sql");
+    view.classList.toggle("mode-logs", mode === "logs");
+  }
+  ["split", "sql", "logs"].forEach(m => {
+    const b = document.getElementById("lm-" + m);
+    if (b) b.classList.toggle("active", m === mode);
+  });
+  const restore = document.getElementById("lm-logs-restore");
+  if (restore) restore.classList.toggle("hidden", mode !== "logs");
+  try { localStorage.setItem("pm_logs_mode", mode); } catch {}
+}
+
+(function initLogsSplitter() {
+  const splitter = document.getElementById("logs-splitter");
+  const container = document.getElementById("view-logs");
+  if (!splitter || !container) return;
+  let dragging = false;
+  splitter.addEventListener("mousedown", (e) => {
+    dragging = true;
+    splitter.classList.add("dragging");
+    document.body.style.cursor = "row-resize";
+    e.preventDefault();
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const rect = container.getBoundingClientRect();
+    if (!rect.height) return;
+    const pct = Math.max(25, Math.min(80, ((e.clientY - rect.top) / rect.height) * 100));
+    container.style.setProperty("--logs-split", pct.toFixed(1) + "%");
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove("dragging");
+    document.body.style.cursor = "";
+  });
+})();
+
 async function loadSqlTable() {
   const archived = document.getElementById("sql-archived").value;
   const data = await api(`/api/atoms?archived=${archived}&limit=250`);
-  document.getElementById("sql-tbody").innerHTML = (data.atoms || []).map(a => `
+  const rows = data.atoms || [];
+  const cnt = document.getElementById("sql-count");
+  if (cnt) cnt.textContent = `${rows.length} rows`;
+  document.getElementById("sql-tbody").innerHTML = rows.map(a => `
     <tr>
       <td class="muted">#${a.id}</td>
       <td class="pri">${esc(a.topic)}</td>
@@ -2228,9 +2345,9 @@ async function loadLogs() {
   document.getElementById("logs-dir").textContent = data.logs_dir;
   const files = data.files || [];
   document.getElementById("logs-body").innerHTML = files.map(f => `
-    <div style="margin-bottom:10px;">
-      <div class="pri bold">${esc(f.name)} <span class="muted">(${f.size_bytes} B)</span></div>
-      <pre style="padding:8px; background:var(--panel2); border:1px solid var(--border); max-height:180px; overflow:auto;">${esc(f.lines.join("\n") || "(empty)")}</pre>
+    <div class="log-file-block">
+      <div class="pri bold" style="margin-bottom:4px;">${esc(f.name)} <span class="muted">(${f.size_bytes} B)</span></div>
+      <pre class="log-file-pre">${esc(f.lines.join("\n") || "(empty)")}</pre>
     </div>
   `).join("") || '<div class="muted">No *.log files found in state logs directory yet.</div>';
 }
@@ -2307,15 +2424,24 @@ document.addEventListener("keydown", (e) => {
   const params = new URLSearchParams(window.location.search);
   const q = params.get("q");
   if (q) document.getElementById("search-q").value = q;
+  try {
+    const savedLogsMode = localStorage.getItem("pm_logs_mode");
+    if (savedLogsMode) setLogsMode(savedLogsMode);
+  } catch {}
   await Promise.all([runSearch(), loadLoopsDashboard()]);
-  const tab = params.get("tab");
-  if (tab && ["console", "loops", "vectors", "vault", "pipeline", "logs"].includes(tab)) {
-    setTab(tab);
-    if (tab === "vectors" && params.get("node")) {
+  const urlTab = params.get("tab");
+  let savedTab = null;
+  try { savedTab = localStorage.getItem("pm_active_tab"); } catch {}
+  const initialTab = VALID_TABS.includes(urlTab)
+    ? urlTab
+    : (VALID_TABS.includes(savedTab) ? savedTab : "console");
+  if (initialTab !== "console") {
+    setTab(initialTab);
+    if (initialTab === "vectors" && params.get("node")) {
       const idx = Math.max(0, parseInt(params.get("node"), 10) || 0);
       await loadVectorSpace();
       if (VEC_DATA && VEC_DATA.nodes && VEC_DATA.nodes[idx]) {
-        await selectVectorNode(VEC_DATA.nodes[idx].id);
+        await selectVectorNode(VEC_DATA.nodes[idx].id, { pushHistory: false });
       }
     }
   }
