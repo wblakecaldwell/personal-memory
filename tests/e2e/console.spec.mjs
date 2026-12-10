@@ -495,4 +495,178 @@ test.describe("personal-memory Web Console + Open-Loop Evaluator + MCP E2E", () 
 
     expect(consoleErrors).toEqual([]);
   });
+
+  test("Browser history (Back/Forward) works across Console rows, search, Vector Space, Loops, Vault, and Logs & SQL", async ({ page }) => {
+    const consoleErrors = [];
+    page.on("pageerror", (e) => consoleErrors.push(e.message));
+
+    await page.goto(srv.info.url);
+    await expect(page.locator("#view-console")).toBeVisible();
+    await expect(page.locator("#search-tbody tr").first()).toBeVisible();
+
+    // 1. Console search -> click a search/log row -> Vector Space -> Back restores search -> Back restores default Console
+    await page.fill("#search-q", "beacon-cli WAL");
+    await page.press("#search-q", "Enter");
+    await expect(page.locator("#search-tbody")).toContainText("beacon-cli");
+    expect(new URL(page.url()).searchParams.get("q")).toBe("beacon-cli WAL");
+
+    const firstRow = page.locator("#search-tbody tr").first();
+    const clickedIdText = (await firstRow.locator("td").first().textContent()).trim();
+    const clickedAtomId = clickedIdText.replace(/^#/, "");
+    await firstRow.click();
+
+    await expect(page.locator("#view-vectors")).toBeVisible();
+    await expect(page.locator("#vec-anchor-box")).toContainText(`SELECTED #${clickedAtomId}`);
+    expect(new URL(page.url()).searchParams.get("tab")).toBe("vectors");
+    expect(new URL(page.url()).searchParams.get("atom")).toBe(clickedAtomId);
+
+    // Single browser Back takes us directly back to Console with the search query preserved
+    await page.goBack();
+    await expect(page.locator("#view-console")).toBeVisible();
+    await expect(page.locator("#search-q")).toHaveValue("beacon-cli WAL");
+    await expect(page.locator("#search-tbody")).toContainText("beacon-cli");
+    expect(new URL(page.url()).searchParams.get("tab")).toBeNull();
+    expect(new URL(page.url()).searchParams.get("q")).toBe("beacon-cli WAL");
+
+    // Second browser Back restores the initial empty search on Console
+    await page.goBack();
+    await expect(page.locator("#view-console")).toBeVisible();
+    await expect(page.locator("#search-q")).toHaveValue("");
+    expect(new URL(page.url()).searchParams.get("q")).toBeNull();
+
+    // Forward twice returns to search then Vector Space atom
+    await page.goForward();
+    await expect(page.locator("#search-q")).toHaveValue("beacon-cli WAL");
+    await page.goForward();
+    await expect(page.locator("#view-vectors")).toBeVisible();
+    await expect(page.locator("#vec-anchor-box")).toContainText(`SELECTED #${clickedAtomId}`);
+
+    // 2. Vector Space JUMP -> neighbor, plot query, and unified #vec-back-btn / browser Back & Forward
+    const firstNb = page.locator("#vec-nb-list .vec-nb-card").first();
+    const nbId = await firstNb.getAttribute("data-nb-id");
+    expect(nbId).toBeTruthy();
+    await firstNb.locator(".vec-jump-btn").click();
+    await expect(page.locator("#vec-anchor-box")).toContainText(`SELECTED #${nbId}`);
+    await expect(page.locator("#vec-back-btn")).toBeVisible();
+    expect(new URL(page.url()).searchParams.get("atom")).toBe(nbId);
+
+    // Browser Back returns to previous anchor and hides #vec-back-btn
+    await page.goBack();
+    await expect(page.locator("#vec-anchor-box")).toContainText(`SELECTED #${clickedAtomId}`);
+    await expect(page.locator("#vec-back-btn")).toBeHidden();
+
+    // Browser Forward returns to jumped neighbor; clicking in-app #vec-back-btn syncs with browser history
+    await page.goForward();
+    await expect(page.locator("#vec-anchor-box")).toContainText(`SELECTED #${nbId}`);
+    await page.click("#vec-back-btn");
+    await expect(page.locator("#vec-anchor-box")).toContainText(`SELECTED #${clickedAtomId}`);
+    await page.goForward();
+    await expect(page.locator("#vec-anchor-box")).toContainText(`SELECTED #${nbId}`);
+    await page.goBack();
+    await expect(page.locator("#vec-anchor-box")).toContainText(`SELECTED #${clickedAtomId}`);
+
+    // Plotting a Vector Space query pushes history; Back clears it
+    await page.fill("#vec-query", "SQLite WAL");
+    await page.click('button:has-text("PLOT")');
+    await expect(page.locator("#vec-legend")).toContainText("SQLite WAL");
+    expect(new URL(page.url()).searchParams.get("q")).toBe("SQLite WAL");
+
+    await page.goBack();
+    await expect(page.locator("#vec-query")).toHaveValue("");
+    await expect(page.locator("#vec-legend")).not.toContainText("SQLite WAL");
+
+    // Back one more time returns to Console
+    await page.goBack();
+    await expect(page.locator("#view-console")).toBeVisible();
+
+    // 3. Loops tab: KPI jump -> filter -> select specific loop -> Back unwinds each step cleanly
+    await page.click("#kpi-open-loops");
+    await expect(page.locator("#view-loops")).toBeVisible();
+    expect(new URL(page.url()).searchParams.get("tab")).toBe("loops");
+
+    await page.click('[data-loop-filter="open"]');
+    expect(new URL(page.url()).searchParams.get("filter")).toBe("open");
+    await expect(page.locator('[data-loop-filter="open"]')).toHaveClass(/active/);
+
+    const secondLoop = page.locator("#loops-queue .loop-q-row").nth(1);
+    const secondLoopId = await secondLoop.getAttribute("data-loop-id");
+    expect(secondLoopId).toBeTruthy();
+    await secondLoop.click();
+    expect(new URL(page.url()).searchParams.get("loop")).toBe(secondLoopId);
+    await expect(secondLoop).toHaveClass(/selected/);
+
+    await page.goBack();
+    expect(new URL(page.url()).searchParams.get("loop")).toBeNull();
+    expect(new URL(page.url()).searchParams.get("filter")).toBe("open");
+
+    await page.goBack();
+    expect(new URL(page.url()).searchParams.get("filter")).toBeNull();
+    await expect(page.locator('[data-loop-filter="all"]')).toHaveClass(/active/);
+
+    await page.goBack();
+    await expect(page.locator("#view-console")).toBeVisible();
+
+    // 4. Vault tab: opening files pushes history, READ/RAW updates URL in place without adding extra Back stops
+    await page.click("#t-vault");
+    await expect(page.locator("#view-vault")).toBeVisible();
+    await expect(page.locator("#vault-files button.active")).toBeVisible();
+    const firstVaultFile = new URL(page.url()).searchParams.get("file");
+    expect(firstVaultFile).toBeTruthy();
+
+    await page.click('#vault-files button:has-text("memory/open-loops.md")');
+    await expect(page.locator("#vault-content")).toContainText("Open Loops");
+    expect(new URL(page.url()).searchParams.get("file")).toBe("memory/open-loops.md");
+
+    await page.click("#vm-raw");
+    await expect(page.locator("#vault-content pre")).toContainText("# Open Loops");
+    expect(new URL(page.url()).searchParams.get("mode")).toBe("raw");
+
+    await page.click('#vault-files button:has-text("memory/log.md")');
+    await expect(page.locator("#vault-title")).toContainText("memory/log.md");
+    expect(new URL(page.url()).searchParams.get("file")).toBe("memory/log.md");
+
+    // Back -> memory/open-loops.md (still RAW)
+    await page.goBack();
+    await expect(page.locator("#vault-title")).toContainText("memory/open-loops.md");
+    await expect(page.locator("#vault-content pre")).toContainText("# Open Loops");
+
+    // Back -> initial vault file (READ)
+    await page.goBack();
+    await expect(page.locator("#vault-title")).toContainText(firstVaultFile);
+    await expect(page.locator("#vm-read")).toHaveClass(/active/);
+
+    // Back -> Console in a single click (no extra entry from auto-opening the default vault file)
+    await page.goBack();
+    await expect(page.locator("#view-console")).toBeVisible();
+
+    // 5. Logs & SQL tab: active vs archived dataset pushes history
+    await page.click("#t-logs");
+    await expect(page.locator("#view-logs")).toBeVisible();
+    await expect(page.locator("#sql-tbody")).toContainText("beacon-cli");
+
+    await page.selectOption("#sql-archived", "1");
+    await expect(page.locator("#sql-tbody")).toContainText("Archived legacy sync note");
+    expect(new URL(page.url()).searchParams.get("archived")).toBe("1");
+
+    await page.goBack();
+    await expect(page.locator("#sql-archived")).toHaveValue("0");
+    await expect(page.locator("#sql-tbody")).toContainText("beacon-cli");
+
+    await page.goForward();
+    await expect(page.locator("#sql-archived")).toHaveValue("1");
+    await expect(page.locator("#sql-tbody")).toContainText("Archived legacy sync note");
+
+    // 6. Direct deep-links (Vault file+mode and legacy Vector Space ?node=1)
+    await page.goto(`${srv.info.url}/?tab=vault&file=memory%2Fopen-loops.md&mode=raw`);
+    await expect(page.locator("#view-vault")).toBeVisible();
+    await expect(page.locator("#vault-title")).toContainText("memory/open-loops.md");
+    await expect(page.locator("#vault-content pre")).toContainText("# Open Loops");
+
+    await page.goto(`${srv.info.url}/?tab=vectors&node=1`);
+    await expect(page.locator("#view-vectors")).toBeVisible();
+    await expect(page.locator("#vec-anchor-box")).toContainText("SELECTED #");
+    expect(new URL(page.url()).searchParams.get("atom")).toBeTruthy();
+
+    expect(consoleErrors).toEqual([]);
+  });
 });

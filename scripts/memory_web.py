@@ -1522,10 +1522,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="box-hd">
         <div class="row" style="flex:1; min-width:240px;">
           <span class="ok bold">query&gt;</span>
-          <input id="search-q" type="text" style="flex:1; min-width:160px;" placeholder="hybrid semantic + FTS5 search (press Enter or / to focus)..." onkeydown="if(event.key==='Enter') runSearch()" />
-          <select id="search-topic" onchange="runSearch()"><option value="all">--topic=all</option></select>
-          <select id="search-k" onchange="runSearch()"><option value="12">--k=12</option><option value="25">--k=25</option><option value="50">--k=50</option></select>
-          <button onclick="runSearch()">RUN</button>
+          <input id="search-q" type="text" style="flex:1; min-width:160px;" placeholder="hybrid semantic + FTS5 search (press Enter or / to focus)..." onkeydown="if(event.key==='Enter') runSearch({ history: 'push' })" />
+          <select id="search-topic" onchange="runSearch({ history: 'push' })"><option value="all">--topic=all</option></select>
+          <select id="search-k" onchange="runSearch({ history: 'push' })"><option value="12">--k=12</option><option value="25">--k=25</option><option value="50">--k=50</option></select>
+          <button onclick="runSearch({ history: 'push' })">RUN</button>
         </div>
         <span id="search-meta" class="muted">ready</span>
       </div>
@@ -1609,11 +1609,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
       <div class="box-body" style="display:flex; flex-direction:column; gap:8px;">
         <div class="row">
-          <input id="vec-query" type="text" style="flex:1; min-width:180px;" placeholder="plot a live search query on the 2D map (embeds via Ollama)..." onkeydown="if(event.key==='Enter') loadVectorSpace()" />
-          <button onclick="loadVectorSpace()">PLOT</button>
-          <select id="vec-topic" onchange="loadVectorSpace()"><option value="all">all topics</option></select>
+          <input id="vec-query" type="text" style="flex:1; min-width:180px;" placeholder="plot a live search query on the 2D map (embeds via Ollama)..." onkeydown="if(event.key==='Enter') loadVectorSpace({ history: 'push' })" />
+          <button onclick="loadVectorSpace({ history: 'push' })">PLOT</button>
+          <select id="vec-topic" onchange="loadVectorSpace({ history: 'push' })"><option value="all">all topics</option></select>
           <label class="muted">edge cos &gt;= <span id="vec-thresh-lbl">0.72</span>
-            <input id="vec-thresh" type="range" min="0.55" max="0.95" step="0.01" value="0.72" oninput="document.getElementById('vec-thresh-lbl').textContent=this.value" onchange="loadVectorSpace()" />
+            <input id="vec-thresh" type="range" min="0.55" max="0.95" step="0.01" value="0.72" oninput="document.getElementById('vec-thresh-lbl').textContent=this.value" onchange="loadVectorSpace({ history: 'push' })" />
           </label>
         </div>
         <canvas id="vec-canvas"></canvas>
@@ -1694,11 +1694,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button id="lm-split" class="active" onclick="setLogsMode('split')">SPLIT</button>
           <button id="lm-sql" onclick="setLogsMode('sql')">SQL FULL</button>
           <button id="lm-logs" onclick="setLogsMode('logs')">LOGS FULL</button>
-          <select id="sql-archived" onchange="loadSqlTable()">
+          <select id="sql-archived" onchange="loadSqlTable({ history: 'push' })">
             <option value="0">archived = 0 (active)</option>
             <option value="1">archived = 1 (archived)</option>
           </select>
-          <button onclick="loadSqlTable()">REFRESH</button>
+          <button onclick="loadSqlTable({ history: 'none' })">REFRESH</button>
         </div>
       </div>
       <div class="scroll-x logs-sql-scroll" id="sql-scroll">
@@ -1783,6 +1783,15 @@ let VEC_PULSE_RAF = null;
 let VAULT_FILES = [];
 let VAULT_CUR = null;
 let VAULT_MODE = "read";
+let NAV_SEQ = 0;
+let SEARCH_REQ_SEQ = 0;
+let VEC_REQ_SEQ = 0;
+let VEC_NB_REQ_SEQ = 0;
+let VAULT_REQ_SEQ = 0;
+let SQL_REQ_SEQ = 0;
+let LAST_SEARCH_KEY = null;
+let LAST_VEC_QUERY_KEY = null;
+let LOOPS_EXPLICIT_SEL = false;
 
 function esc(s) {
   return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
@@ -2124,8 +2133,272 @@ function renderSettingsPage() {
   }).join("");
 }
 
+function setSelectIfValid(el, val, fallback) {
+  if (!el) return;
+  const hasOpt = Array.from(el.options).some(o => o.value === val);
+  el.value = hasOpt ? val : fallback;
+}
+
+function currentSearchKey() {
+  const q = document.getElementById("search-q").value.trim();
+  const topic = document.getElementById("search-topic").value || "all";
+  const k = document.getElementById("search-k").value || "12";
+  return `${q}\0${topic}\0${k}`;
+}
+
+function currentVectorQueryKey() {
+  const topic = document.getElementById("vec-topic").value || "all";
+  const thresh = document.getElementById("vec-thresh").value || "0.72";
+  const q = document.getElementById("vec-query").value.trim();
+  return `${topic}\0${thresh}\0${q}`;
+}
+
+function buildRoute(tab = ACTIVE_TAB, overrides = {}) {
+  const t = VALID_TABS.includes(tab) ? tab : "console";
+  const url = new URL(window.location.pathname, window.location.origin);
+  const state = { tab: t };
+  let title = "personal-memory // " + t;
+
+  if (t === "console") {
+    const q = overrides.q !== undefined ? String(overrides.q) : document.getElementById("search-q").value.trim();
+    const topic = overrides.topic !== undefined ? String(overrides.topic) : (document.getElementById("search-topic").value || "all");
+    const k = overrides.k !== undefined ? String(overrides.k) : (document.getElementById("search-k").value || "12");
+    if (q) url.searchParams.set("q", q);
+    if (topic && topic !== "all") url.searchParams.set("topic", topic);
+    if (k && k !== "12") url.searchParams.set("k", k);
+    state.q = q;
+    state.topic = topic;
+    state.k = k;
+    if (q) title = `personal-memory // console · "${q}"`;
+  } else if (t === "loops") {
+    url.searchParams.set("tab", "loops");
+    const filter = overrides.filter !== undefined ? overrides.filter : LOOPS_FILTER;
+    const loop = overrides.loop !== undefined ? overrides.loop : (LOOPS_EXPLICIT_SEL ? LOOPS_SELECTED_ID : null);
+    if (filter && filter !== "all") url.searchParams.set("filter", filter);
+    if (loop) url.searchParams.set("loop", loop);
+    state.filter = filter || "all";
+    state.loop = loop || null;
+    if (state.filter !== "all") title = `personal-memory // loops · ${state.filter}`;
+  } else if (t === "vectors") {
+    url.searchParams.set("tab", "vectors");
+    const atom = overrides.atom !== undefined ? overrides.atom : VEC_SELECTED;
+    const topic = overrides.topic !== undefined ? String(overrides.topic) : (document.getElementById("vec-topic").value || "all");
+    const thresh = overrides.thresh !== undefined ? String(overrides.thresh) : (document.getElementById("vec-thresh").value || "0.72");
+    const q = overrides.q !== undefined ? String(overrides.q) : document.getElementById("vec-query").value.trim();
+    const atomNum = (atom !== null && atom !== undefined && !Number.isNaN(Number(atom))) ? Number(atom) : null;
+    if (atomNum !== null) url.searchParams.set("atom", String(atomNum));
+    if (topic && topic !== "all") url.searchParams.set("topic", topic);
+    if (thresh && thresh !== "0.72") url.searchParams.set("thresh", thresh);
+    if (q) url.searchParams.set("q", q);
+    state.atom = atomNum;
+    state.topic = topic;
+    state.thresh = thresh;
+    state.q = q;
+    state.vecHistory = Array.isArray(overrides.vecHistory) ? overrides.vecHistory.slice() : VEC_HISTORY.slice();
+    state.vecBackIsBrowserPrev = Boolean(overrides.vecBackIsBrowserPrev);
+    if (atomNum !== null) title = `personal-memory // vectors · #${atomNum}`;
+  } else if (t === "vault") {
+    url.searchParams.set("tab", "vault");
+    const file = overrides.file !== undefined ? overrides.file : (VAULT_CUR ? VAULT_CUR.path : null);
+    const mode = overrides.mode !== undefined ? overrides.mode : VAULT_MODE;
+    if (file) url.searchParams.set("file", file);
+    if (mode === "raw") url.searchParams.set("mode", "raw");
+    state.file = file || null;
+    state.mode = mode === "raw" ? "raw" : "read";
+    if (file) title = `personal-memory // vault · ${file}`;
+  } else if (t === "pipeline") {
+    url.searchParams.set("tab", "pipeline");
+  } else if (t === "logs") {
+    url.searchParams.set("tab", "logs");
+    const archived = overrides.archived !== undefined ? String(overrides.archived) : (document.getElementById("sql-archived").value || "0");
+    const mode = overrides.mode !== undefined ? overrides.mode : LOGS_MODE;
+    if (archived === "1") url.searchParams.set("archived", "1");
+    if (mode && mode !== "split") url.searchParams.set("mode", mode);
+    state.archived = archived === "1" ? "1" : "0";
+    state.mode = mode || "split";
+    if (state.archived === "1") title = "personal-memory // logs · archived";
+  } else if (t === "settings") {
+    url.searchParams.set("tab", "settings");
+  }
+
+  return {
+    url: url.pathname + url.search,
+    state,
+    title,
+  };
+}
+
+function syncHistory(mode, tab = ACTIVE_TAB, overrides = {}) {
+  if (!mode || mode === "none") return;
+  try {
+    const route = buildRoute(tab, overrides);
+    const currentUrl = window.location.pathname + window.location.search;
+    const prevState = (window.history.state && typeof window.history.state === "object")
+      ? window.history.state
+      : null;
+
+    if (mode === "push") {
+      if (currentUrl === route.url && prevState && prevState.tab === route.state.tab) {
+        window.history.replaceState({ ...route.state, scrollY: window.scrollY }, "", route.url);
+        document.title = route.title;
+        return;
+      }
+      if (prevState) {
+        window.history.replaceState({ ...prevState, scrollY: window.scrollY }, "", currentUrl);
+      }
+      window.history.pushState({ ...route.state, scrollY: 0 }, "", route.url);
+      document.title = route.title;
+    } else if (mode === "replace") {
+      const keepScroll = (prevState && prevState.tab === route.state.tab && typeof prevState.scrollY === "number")
+        ? prevState.scrollY
+        : window.scrollY;
+      window.history.replaceState({ ...route.state, scrollY: keepScroll }, "", route.url);
+      document.title = route.title;
+    }
+  } catch {}
+}
+
+function applyConsoleParamsFromUrl(params, state = null) {
+  const q = params.has("q") ? params.get("q") : (state && state.q !== undefined ? state.q : "");
+  const topic = params.has("topic") ? params.get("topic") : (state && state.topic !== undefined ? state.topic : "all");
+  const k = params.has("k") ? params.get("k") : (state && state.k !== undefined ? state.k : "12");
+  document.getElementById("search-q").value = q || "";
+  setSelectIfValid(document.getElementById("search-topic"), topic || "all", "all");
+  setSelectIfValid(document.getElementById("search-k"), k || "12", "12");
+}
+
+function applyLoopsParamsFromUrl(params, state = null) {
+  const validFilters = ["all", "needs_confirm", "auto_closed", "open", "done"];
+  const f = params.get("filter") || (state && state.filter) || "all";
+  LOOPS_FILTER = validFilters.includes(f) ? f : "all";
+  const loopId = params.get("loop") || (state && state.loop) || null;
+  LOOPS_SELECTED_ID = loopId;
+  LOOPS_EXPLICIT_SEL = Boolean(loopId);
+}
+
+function applyVectorParamsFromUrl(params, state = null) {
+  const q = params.has("q") ? params.get("q") : (state && state.q !== undefined ? state.q : "");
+  const topic = params.has("topic") ? params.get("topic") : (state && state.topic !== undefined ? state.topic : "all");
+  const thresh = params.has("thresh") ? params.get("thresh") : (state && state.thresh !== undefined ? state.thresh : "0.72");
+  document.getElementById("vec-query").value = q || "";
+  setSelectIfValid(document.getElementById("vec-topic"), topic || "all", "all");
+  const tEl = document.getElementById("vec-thresh");
+  tEl.value = thresh || "0.72";
+  document.getElementById("vec-thresh-lbl").textContent = tEl.value;
+}
+
+function applyVaultParamsFromUrl(params, state = null) {
+  const mode = params.get("mode") || (state && state.mode) || "read";
+  setVaultMode(mode === "raw" ? "raw" : "read", { history: "none" });
+}
+
+function applyLogsParamsFromUrl(params, state = null) {
+  const archived = params.get("archived") || (state && state.archived) || "0";
+  setSelectIfValid(document.getElementById("sql-archived"), archived === "1" ? "1" : "0", "0");
+  const modeParam = params.get("mode") || (state && state.mode) || null;
+  if (modeParam && ["split", "sql", "logs"].includes(modeParam)) {
+    setLogsMode(modeParam, { history: "none" });
+  }
+}
+
+async function restoreFromLocation(histState) {
+  const seq = ++NAV_SEQ;
+  const params = new URLSearchParams(window.location.search);
+  const urlTab = params.get("tab");
+  const state = (histState && typeof histState === "object") ? histState : null;
+  const tab = VALID_TABS.includes(urlTab)
+    ? urlTab
+    : (state && VALID_TABS.includes(state.tab) ? state.tab : "console");
+  const scrollY = (state && typeof state.scrollY === "number") ? state.scrollY : 0;
+
+  if (tab === "console") {
+    applyConsoleParamsFromUrl(params, state);
+    setTab("console", { history: "none", skipScroll: true, bumpNavSeq: false });
+    if (currentSearchKey() !== LAST_SEARCH_KEY) {
+      await runSearch({ history: "none" });
+      if (seq !== NAV_SEQ) return;
+    }
+  } else if (tab === "loops") {
+    applyLoopsParamsFromUrl(params, state);
+    setTab("loops", { history: "none", skipScroll: true, bumpNavSeq: false, skipLoopsReload: Boolean(LOOPS_DATA) });
+    if (LOOPS_DATA) renderLoopsQueueAndInspector();
+  } else if (tab === "vectors") {
+    applyVectorParamsFromUrl(params, state);
+    VEC_HISTORY = (state && Array.isArray(state.vecHistory)) ? state.vecHistory.slice() : [];
+    updateVectorBackButton();
+    setTab("vectors", { history: "none", skipAutoVectorLoad: true, skipScroll: true, bumpNavSeq: false });
+
+    if (!VEC_DATA || currentVectorQueryKey() !== LAST_VEC_QUERY_KEY) {
+      await loadVectorSpace({ history: "none", autoSelect: false });
+      if (seq !== NAV_SEQ) return;
+    }
+
+    let targetAtomId = null;
+    const atomParam = params.get("atom");
+    if (atomParam !== null && atomParam !== "") {
+      const parsedId = parseInt(atomParam, 10);
+      if (!Number.isNaN(parsedId)) targetAtomId = parsedId;
+    } else if (state && state.atom !== null && state.atom !== undefined) {
+      targetAtomId = Number(state.atom);
+    } else if (params.get("node") !== null) {
+      const idx = Math.max(0, parseInt(params.get("node"), 10) || 0);
+      if (VEC_DATA && VEC_DATA.nodes && VEC_DATA.nodes[idx]) {
+        targetAtomId = VEC_DATA.nodes[idx].id;
+      }
+    } else if (VEC_DATA && VEC_DATA.nodes && VEC_DATA.nodes.length) {
+      targetAtomId = VEC_DATA.nodes[0].id;
+    }
+
+    if (targetAtomId !== null && (VEC_SELECTED !== targetAtomId || !VEC_NEIGHBORS || VEC_NEIGHBORS.id !== targetAtomId)) {
+      await selectVectorNode(targetAtomId, { pushHistory: false, history: "none" });
+      if (seq !== NAV_SEQ) return;
+    } else if (VEC_DATA) {
+      VEC_PEEK = null;
+      if (VEC_NEIGHBORS) renderVectorInspector();
+      renderVectorLegend();
+      requestAnimationFrame(() => drawVectorCanvas());
+      syncVectorPulse();
+    }
+  } else if (tab === "vault") {
+    applyVaultParamsFromUrl(params, state);
+    setTab("vault", { history: "none", skipAutoVaultLoad: true, skipScroll: true, bumpNavSeq: false });
+    const fileParam = params.get("file") || (state && state.file) || null;
+    if (!VAULT_FILES.length) {
+      await loadVaultFiles({ history: "none", initialFile: fileParam });
+      if (seq !== NAV_SEQ) return;
+    } else {
+      const targetFile = fileParam || (VAULT_FILES[0] ? VAULT_FILES[0].path : null);
+      if (targetFile && (!VAULT_CUR || VAULT_CUR.path !== targetFile)) {
+        await openVaultFile(targetFile, { history: "none" });
+        if (seq !== NAV_SEQ) return;
+      } else {
+        renderVaultFilesList();
+        renderVaultBody();
+      }
+    }
+  } else if (tab === "logs") {
+    applyLogsParamsFromUrl(params, state);
+    setTab("logs", { history: "none", skipScroll: true, bumpNavSeq: false });
+  } else {
+    setTab(tab, { history: "none", skipScroll: true, bumpNavSeq: false });
+  }
+
+  document.title = buildRoute(tab).title;
+  requestAnimationFrame(() => window.scrollTo(0, scrollY));
+}
+
+window.addEventListener("popstate", (e) => {
+  restoreFromLocation(e.state);
+});
+
 function setTab(name, opts = {}) {
   if (!VALID_TABS.includes(name)) name = "console";
+  const historyMode = opts.history !== undefined
+    ? opts.history
+    : (opts.persist === false ? "none" : "push");
+  if (opts.bumpNavSeq !== false && historyMode === "push") {
+    NAV_SEQ++;
+  }
   ACTIVE_TAB = name;
   VALID_TABS.forEach(t => {
     document.getElementById("view-" + t).classList.toggle("hidden", t !== name);
@@ -2138,29 +2411,27 @@ function setTab(name, opts = {}) {
   }
   if (opts.persist !== false) {
     try { localStorage.setItem("pm_active_tab", name); } catch {}
-    try {
-      const url = new URL(window.location.href);
-      if (name === "console") url.searchParams.delete("tab");
-      else url.searchParams.set("tab", name);
-      if (name !== "vectors") url.searchParams.delete("node");
-      window.history.replaceState(null, "", url.pathname + url.search + url.hash);
-    } catch {}
   }
-  if (name === "loops") loadLoopsDashboard();
+  syncHistory(historyMode, name, opts.historyOverrides || {});
+  if (name === "loops" && !opts.skipLoopsReload) loadLoopsDashboard();
   if (name === "vectors") {
-    if (!VEC_DATA) loadVectorSpace();
-    else {
-      requestAnimationFrame(() => drawVectorCanvas());
-      syncVectorPulse();
+    if (!opts.skipAutoVectorLoad) {
+      if (!VEC_DATA) loadVectorSpace({ history: historyMode === "none" ? "none" : "replace", autoSelect: true });
+      else {
+        requestAnimationFrame(() => drawVectorCanvas());
+        syncVectorPulse();
+      }
     }
   } else {
     stopVectorPulse();
   }
-  if (name === "vault" && !VAULT_FILES.length) loadVaultFiles();
-  if (name === "logs") { loadSqlTable(); loadLogs(); }
+  if (name === "vault" && !opts.skipAutoVaultLoad && !VAULT_FILES.length) {
+    loadVaultFiles({ history: historyMode === "none" ? "none" : "replace" });
+  }
+  if (name === "logs") { loadSqlTable({ history: "none" }); loadLogs(); }
   if (name === "pipeline") renderPipeline();
   if (name === "settings") renderSettingsPage();
-  window.scrollTo(0, 0);
+  if (!opts.skipScroll) window.scrollTo(0, 0);
 }
 
 function toggleTheme() {
@@ -2223,12 +2494,18 @@ async function loadOverview() {
     return `<div class="kv"><span>${esc(t.padEnd(12," "))}</span><span style="color:${colors[idx % colors.length]}">${asciiBar(cnt / total, 18)}</span><span>${cnt} (${pct}%)</span></div>`;
   }).join("") || '<div class="muted">No active memories yet.</div>';
 
-  // Populate topic dropdowns
+  // Populate topic dropdowns (preserving current selections)
+  const searchTopicEl = document.getElementById("search-topic");
+  const vecTopicEl = document.getElementById("vec-topic");
+  const prevSearchTopic = searchTopicEl.value || "all";
+  const prevVecTopic = vecTopicEl.value || "all";
   const opts = ['<option value="all">--topic=all</option>']
     .concat(topics.map(([t, cnt]) => `<option value="${esc(t)}">--topic=${esc(t)} (${cnt})</option>`))
     .join("");
-  document.getElementById("search-topic").innerHTML = opts;
-  document.getElementById("vec-topic").innerHTML = opts.replaceAll("--topic=", "");
+  searchTopicEl.innerHTML = opts;
+  vecTopicEl.innerHTML = opts.replaceAll("--topic=", "");
+  setSelectIfValid(searchTopicEl, prevSearchTopic, "all");
+  setSelectIfValid(vecTopicEl, prevVecTopic, "all");
 
   // Guardrails
   const allOk = gr.loopback_only && gr.host_check && gr.vault_marker && gr.pre_push_hook;
@@ -2262,14 +2539,22 @@ async function loadOverview() {
   showRawApi("overview");
 }
 
-async function runSearch() {
+async function runSearch(opts = {}) {
   const q = document.getElementById("search-q").value.trim();
   const topic = document.getElementById("search-topic").value;
   const k = document.getElementById("search-k").value;
+  const historyMode = opts.history || "none";
+  if (historyMode !== "none" && ACTIVE_TAB === "console") {
+    syncHistory(historyMode, "console", { q, topic, k });
+  }
+  const reqSeq = ++SEARCH_REQ_SEQ;
+  const searchKey = `${q}\0${topic}\0${k}`;
   document.getElementById("search-meta").textContent = "searching...";
   try {
     const res = await api(`/api/search?q=${encodeURIComponent(q)}&topic=${encodeURIComponent(topic)}&k=${k}`);
+    if (reqSeq !== SEARCH_REQ_SEQ) return;
     LAST_SEARCH = res;
+    LAST_SEARCH_KEY = searchKey;
     document.getElementById("search-meta").textContent =
       `${res.hits.length} rows · ${res.latency_ms}ms · mode=${res.mode}` + (res.warning ? ` (fallback)` : "");
     document.getElementById("search-tbody").innerHTML = res.hits.map(h => `
@@ -2285,6 +2570,7 @@ async function runSearch() {
       </tr>
     `).join("") || '<tr><td colspan="8" class="muted">0 matching atoms.</td></tr>';
   } catch (e) {
+    if (reqSeq !== SEARCH_REQ_SEQ) return;
     document.getElementById("search-meta").textContent = "error: " + e.message;
   }
 }
@@ -2370,14 +2656,26 @@ function getFilteredLoops() {
   return items.filter(i => i.status === LOOPS_FILTER);
 }
 
-function setLoopsFilter(f) {
+function setLoopsFilter(f, opts = {}) {
+  const historyMode = opts.history !== undefined ? opts.history : "push";
   LOOPS_FILTER = f;
+  LOOPS_EXPLICIT_SEL = false;
+  LOOPS_SELECTED_ID = null;
   renderLoopsQueueAndInspector();
+  if (ACTIVE_TAB === "loops") {
+    syncHistory(historyMode, "loops", { filter: f, loop: null });
+  }
 }
 
-function selectLoopItem(id) {
+function selectLoopItem(id, opts = {}) {
+  const historyMode = opts.history !== undefined ? opts.history : "push";
+  if (historyMode === "push" && LOOPS_SELECTED_ID === id && LOOPS_EXPLICIT_SEL) return;
   LOOPS_SELECTED_ID = id;
+  LOOPS_EXPLICIT_SEL = true;
   renderLoopsQueueAndInspector();
+  if (ACTIVE_TAB === "loops") {
+    syncHistory(historyMode, "loops", { filter: LOOPS_FILTER, loop: id });
+  }
 }
 
 function renderLoopsQueueAndInspector() {
@@ -2685,73 +2983,124 @@ function clearPeekNeighbor() {
 }
 
 function jumpToNeighbor(id) {
-  selectVectorNode(id, { pushHistory: true });
+  selectVectorNode(id, { pushHistory: true, history: "push", vecBackIsBrowserPrev: true });
 }
 
 function goBackVector() {
   if (!VEC_HISTORY.length) return;
+  if (window.history.state && window.history.state.vecBackIsBrowserPrev) {
+    window.history.back();
+    return;
+  }
   const prev = VEC_HISTORY.pop();
   updateVectorBackButton();
-  selectVectorNode(prev, { pushHistory: false });
+  selectVectorNode(prev, { pushHistory: false, history: "push", vecBackIsBrowserPrev: false });
 }
 
 async function setVectorK(val) {
   const nextK = Math.max(1, Math.min(25, parseInt(val, 10) || 12));
   VEC_K = nextK;
   if (VEC_SELECTED !== null) {
-    await selectVectorNode(VEC_SELECTED, { pushHistory: false, keepPeek: true });
+    await selectVectorNode(VEC_SELECTED, { pushHistory: false, keepPeek: true, history: "none" });
   }
 }
 
-async function loadVectorSpace() {
+async function loadVectorSpace(opts = {}) {
   const topic = document.getElementById("vec-topic").value;
   const thresh = document.getElementById("vec-thresh").value;
   const q = document.getElementById("vec-query").value.trim();
+  const historyMode = opts.history || "none";
+  const autoSelect = opts.autoSelect !== undefined ? opts.autoSelect : true;
+  if (historyMode === "push" && ACTIVE_TAB === "vectors") {
+    syncHistory("push", "vectors", { topic, thresh, q, vecBackIsBrowserPrev: false });
+  }
+  const reqSeq = ++VEC_REQ_SEQ;
+  const navSeq = NAV_SEQ;
+  const vecKey = `${topic}\0${thresh}\0${q}`;
   document.getElementById("vec-meta").textContent = "computing 2D PCA...";
   try {
-    VEC_DATA = await api(`/api/vectors?topic=${encodeURIComponent(topic)}&threshold=${thresh}&q=${encodeURIComponent(q)}`);
+    const data = await api(`/api/vectors?topic=${encodeURIComponent(topic)}&threshold=${thresh}&q=${encodeURIComponent(q)}`);
+    if (reqSeq !== VEC_REQ_SEQ || navSeq !== NAV_SEQ) return;
+    VEC_DATA = data;
+    LAST_VEC_QUERY_KEY = vecKey;
     document.getElementById("vec-meta").textContent =
       `${VEC_DATA.count} nodes (${VEC_DATA.dim}d) · ${VEC_DATA.edges.length} edges · ${VEC_DATA.condense_pairs} condense pairs`;
     renderVectorLegend();
-    if (!VEC_SELECTED && VEC_DATA.nodes.length) {
-      await selectVectorNode(VEC_DATA.nodes[0].id, { pushHistory: false });
+    if (autoSelect && !VEC_SELECTED && VEC_DATA.nodes.length) {
+      await selectVectorNode(VEC_DATA.nodes[0].id, {
+        pushHistory: false,
+        history: historyMode === "none" ? "none" : "replace",
+      });
     } else {
+      if (historyMode === "replace" && ACTIVE_TAB === "vectors") {
+        syncHistory("replace", "vectors", { topic, thresh, q });
+      }
       if (VEC_NEIGHBORS) renderVectorInspector();
       syncVectorPulse();
     }
   } catch (e) {
+    if (reqSeq !== VEC_REQ_SEQ || navSeq !== NAV_SEQ) return;
     document.getElementById("vec-meta").textContent = "error: " + e.message;
   }
 }
 
 async function selectVectorNode(id, opts = {}) {
-  const pushHistory = opts.pushHistory !== undefined ? opts.pushHistory : (VEC_SELECTED !== null && VEC_SELECTED !== id);
-  if (pushHistory && VEC_SELECTED !== null && VEC_SELECTED !== id) {
+  const numId = Number(id);
+  const pushHistory = opts.pushHistory !== undefined ? opts.pushHistory : (VEC_SELECTED !== null && VEC_SELECTED !== numId);
+  const historyMode = opts.history !== undefined ? opts.history : "push";
+  if (pushHistory && VEC_SELECTED !== null && VEC_SELECTED !== numId) {
     VEC_HISTORY.push(VEC_SELECTED);
     if (VEC_HISTORY.length > 30) VEC_HISTORY.shift();
   }
-  VEC_SELECTED = id;
+  VEC_SELECTED = numId;
   if (!opts.keepPeek) VEC_PEEK = null;
-  document.getElementById("vec-sel-id").textContent = "#" + id;
+  document.getElementById("vec-sel-id").textContent = "#" + numId;
   updateVectorBackButton();
+  if (historyMode !== "none" && ACTIVE_TAB === "vectors") {
+    syncHistory(historyMode, "vectors", {
+      atom: numId,
+      vecHistory: VEC_HISTORY.slice(),
+      vecBackIsBrowserPrev: Boolean(opts.vecBackIsBrowserPrev),
+    });
+  }
+  const reqSeq = ++VEC_NB_REQ_SEQ;
+  const navSeq = NAV_SEQ;
   try {
-    VEC_NEIGHBORS = await api(`/api/vectors/neighbors?id=${id}&k=${VEC_K}`);
+    const nbData = await api(`/api/vectors/neighbors?id=${numId}&k=${VEC_K}`);
+    if (reqSeq !== VEC_NB_REQ_SEQ || navSeq !== NAV_SEQ) return;
+    VEC_NEIGHBORS = nbData;
     if (VEC_PEEK !== null && !(VEC_NEIGHBORS.neighbors || []).some(nb => nb.id === VEC_PEEK)) {
       VEC_PEEK = null;
     }
     renderVectorInspector();
     renderVectorLegend();
   } catch (e) {
+    if (reqSeq !== VEC_NB_REQ_SEQ || navSeq !== NAV_SEQ) return;
     document.getElementById("vec-inspector").innerHTML = `<div class="err">${esc(e.message)}</div>`;
   }
   syncVectorPulse();
 }
 
-function jumpToVector(id) {
-  setTab("vectors");
-  const go = () => selectVectorNode(id, { pushHistory: true });
-  if (!VEC_DATA) loadVectorSpace().then(go);
-  else go();
+async function jumpToVector(id) {
+  const numId = Number(id);
+  const seq = ++NAV_SEQ;
+  if (VEC_SELECTED !== null && VEC_SELECTED !== numId) {
+    VEC_HISTORY.push(VEC_SELECTED);
+    if (VEC_HISTORY.length > 30) VEC_HISTORY.shift();
+  }
+  VEC_SELECTED = numId;
+  VEC_PEEK = null;
+  setTab("vectors", { history: "none", skipAutoVectorLoad: true, bumpNavSeq: false });
+  syncHistory("push", "vectors", {
+    atom: numId,
+    vecHistory: VEC_HISTORY.slice(),
+    vecBackIsBrowserPrev: false,
+  });
+  if (!VEC_DATA) {
+    await loadVectorSpace({ history: "none", autoSelect: false });
+    if (seq !== NAV_SEQ) return;
+  }
+  await selectVectorNode(numId, { pushHistory: false, history: "none" });
 }
 
 function drawVectorCanvas(nowMs) {
@@ -2920,7 +3269,7 @@ document.getElementById("vec-canvas").addEventListener("click", (e) => {
     const d = Math.hypot(n.x * rect.width - mx, n.y * rect.height - my);
     if (d < best) { best = d; hit = n; }
   }
-  if (hit) selectVectorNode(hit.id, { pushHistory: true });
+  if (hit) selectVectorNode(hit.id, { pushHistory: true, history: "push", vecBackIsBrowserPrev: true });
 });
 
 // Draggable splitter between 2D map and inspector
@@ -2955,31 +3304,55 @@ document.getElementById("vec-canvas").addEventListener("click", (e) => {
 window.addEventListener("resize", () => { if (VEC_DATA) drawVectorCanvas(); });
 
 // VAULT
-async function loadVaultFiles() {
-  const data = await api("/api/vault/files");
-  VAULT_FILES = data.files || [];
+function renderVaultFilesList() {
   document.getElementById("vault-files").innerHTML = VAULT_FILES.map(f => `
     <button class="file-btn ${VAULT_CUR && VAULT_CUR.path === f.path ? 'active' : ''}" onclick='openVaultFile(${JSON.stringify(f.path)})'>
       <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(f.path)}</span>
       <span class="muted">${(f.size_bytes/1024).toFixed(1)}K</span>
     </button>
   `).join("") || '<div class="muted">No markdown files found.</div>';
-  if (VAULT_FILES.length && !VAULT_CUR) openVaultFile(VAULT_FILES[0].path);
 }
 
-async function openVaultFile(path) {
-  VAULT_CUR = await api(`/api/vault/file?path=${encodeURIComponent(path)}`);
-  document.getElementById("vault-title").textContent = "├─[ " + VAULT_CUR.path + " ]";
+async function loadVaultFiles(opts = {}) {
+  const navSeq = NAV_SEQ;
+  const data = await api("/api/vault/files");
+  if (navSeq !== NAV_SEQ) return;
+  VAULT_FILES = data.files || [];
+  renderVaultFilesList();
+  const wanted = opts.initialFile && VAULT_FILES.some(f => f.path === opts.initialFile)
+    ? opts.initialFile
+    : (VAULT_CUR ? VAULT_CUR.path : (VAULT_FILES.length ? VAULT_FILES[0].path : null));
+  if (wanted && (!VAULT_CUR || VAULT_CUR.path !== wanted)) {
+    await openVaultFile(wanted, { history: opts.history || "replace" });
+  }
+}
+
+async function openVaultFile(path, opts = {}) {
+  const historyMode = opts.history !== undefined ? opts.history : "push";
+  if (historyMode !== "none" && ACTIVE_TAB === "vault") {
+    syncHistory(historyMode, "vault", { file: path });
+  }
+  const reqSeq = ++VAULT_REQ_SEQ;
+  const navSeq = NAV_SEQ;
+  const fileData = await api(`/api/vault/file?path=${encodeURIComponent(path)}`);
+  if (reqSeq !== VAULT_REQ_SEQ || navSeq !== NAV_SEQ) return;
+  VAULT_CUR = fileData;
+  const titleEl = document.getElementById("vault-title");
+  titleEl.dataset.tuiTitle = "├─[ " + VAULT_CUR.path + " ]";
+  titleEl.textContent = isTerminalTheme(getActivePrefs().theme) ? titleEl.dataset.tuiTitle : VAULT_CUR.path;
   document.getElementById("vault-stat").textContent = `${VAULT_CUR.size_bytes} B · ${VAULT_CUR.mtime}`;
-  loadVaultFiles();
+  renderVaultFilesList();
   renderVaultBody();
 }
 
-function setVaultMode(mode) {
-  VAULT_MODE = mode;
-  document.getElementById("vm-read").classList.toggle("active", mode === "read");
-  document.getElementById("vm-raw").classList.toggle("active", mode === "raw");
+function setVaultMode(mode, opts = {}) {
+  VAULT_MODE = mode === "raw" ? "raw" : "read";
+  document.getElementById("vm-read").classList.toggle("active", VAULT_MODE === "read");
+  document.getElementById("vm-raw").classList.toggle("active", VAULT_MODE === "raw");
   renderVaultBody();
+  if (opts.history !== "none" && ACTIVE_TAB === "vault") {
+    syncHistory(opts.history || "replace", "vault", { mode: VAULT_MODE });
+  }
 }
 
 function inlineMd(s) {
@@ -3048,7 +3421,7 @@ function showRawApi(which) {
 }
 
 // LOGS & SQL
-function setLogsMode(mode) {
+function setLogsMode(mode, opts = {}) {
   if (!["split", "sql", "logs"].includes(mode)) mode = "split";
   LOGS_MODE = mode;
   const view = document.getElementById("view-logs");
@@ -3063,6 +3436,9 @@ function setLogsMode(mode) {
   const restore = document.getElementById("lm-logs-restore");
   if (restore) restore.classList.toggle("hidden", mode !== "logs");
   try { localStorage.setItem("pm_logs_mode", mode); } catch {}
+  if (opts.history !== "none" && ACTIVE_TAB === "logs") {
+    syncHistory(opts.history || "replace", "logs", { mode });
+  }
 }
 
 (function initLogsSplitter() {
@@ -3091,9 +3467,15 @@ function setLogsMode(mode) {
   });
 })();
 
-async function loadSqlTable() {
+async function loadSqlTable(opts = {}) {
   const archived = document.getElementById("sql-archived").value;
+  const historyMode = opts.history || "none";
+  if (historyMode !== "none" && ACTIVE_TAB === "logs") {
+    syncHistory(historyMode, "logs", { archived });
+  }
+  const reqSeq = ++SQL_REQ_SEQ;
   const data = await api(`/api/atoms?archived=${archived}&limit=250`);
+  if (reqSeq !== SQL_REQ_SEQ) return;
   const rows = data.atoms || [];
   const cnt = document.getElementById("sql-count");
   if (cnt) cnt.textContent = `${rows.length} rows`;
@@ -3142,10 +3524,10 @@ document.addEventListener("keydown", (e) => {
     const sel = idx >= 0 ? visible[idx] : null;
     if ((e.key === "j" || e.key === "ArrowDown") && visible.length) {
       e.preventDefault();
-      selectLoopItem(visible[(idx + 1 + visible.length) % visible.length].loop_id);
+      selectLoopItem(visible[(idx + 1 + visible.length) % visible.length].loop_id, { history: "replace" });
     } else if ((e.key === "k" || e.key === "ArrowUp") && visible.length) {
       e.preventDefault();
-      selectLoopItem(visible[(idx - 1 + visible.length) % visible.length].loop_id);
+      selectLoopItem(visible[(idx - 1 + visible.length) % visible.length].loop_id, { history: "replace" });
     } else if (sel && sel.status === "needs_confirm" && e.key === "y") {
       resolveLoopAction(sel.loop_id, "confirm");
     } else if (sel && sel.status === "needs_confirm" && e.key === "n") {
@@ -3191,6 +3573,9 @@ document.addEventListener("keydown", (e) => {
 
 // Boot
 (async function init() {
+  if ("scrollRestoration" in window.history) {
+    window.history.scrollRestoration = "manual";
+  }
   try {
     const rawPrev = sessionStorage.getItem("pm_preview_prefs");
     if (rawPrev) {
@@ -3200,29 +3585,68 @@ document.addEventListener("keydown", (e) => {
   } catch {}
   applyVisualPrefs();
   await loadOverview();
+
   const params = new URLSearchParams(window.location.search);
-  const q = params.get("q");
-  if (q) document.getElementById("search-q").value = q;
+  const urlTab = params.get("tab");
+  const hasConsoleParams = params.has("q") || params.has("topic") || params.has("k");
+
   try {
     const savedLogsMode = localStorage.getItem("pm_logs_mode");
-    if (savedLogsMode) setLogsMode(savedLogsMode);
+    if (savedLogsMode) setLogsMode(savedLogsMode, { history: "none" });
   } catch {}
-  await Promise.all([runSearch(), loadLoopsDashboard()]);
-  const urlTab = params.get("tab");
+
   let savedTab = null;
   try { savedTab = localStorage.getItem("pm_active_tab"); } catch {}
+
   const initialTab = VALID_TABS.includes(urlTab)
     ? urlTab
-    : (VALID_TABS.includes(savedTab) ? savedTab : "console");
-  if (initialTab !== "console") {
-    setTab(initialTab);
-    if (initialTab === "vectors" && params.get("node")) {
-      const idx = Math.max(0, parseInt(params.get("node"), 10) || 0);
-      await loadVectorSpace();
+    : (hasConsoleParams ? "console" : (VALID_TABS.includes(savedTab) ? savedTab : "console"));
+
+  if (initialTab === "console") {
+    applyConsoleParamsFromUrl(params);
+  } else if (initialTab === "loops") {
+    applyLoopsParamsFromUrl(params);
+  } else if (initialTab === "vectors") {
+    applyVectorParamsFromUrl(params);
+  } else if (initialTab === "vault") {
+    applyVaultParamsFromUrl(params);
+  } else if (initialTab === "logs") {
+    applyLogsParamsFromUrl(params);
+  }
+
+  await Promise.all([runSearch({ history: "none" }), loadLoopsDashboard()]);
+
+  if (initialTab === "console") {
+    setTab("console", { history: "replace", skipScroll: true, bumpNavSeq: false });
+  } else if (initialTab === "vectors") {
+    const atomParam = params.get("atom");
+    const legacyNodeParam = params.get("node");
+    setTab("vectors", { history: "none", skipAutoVectorLoad: true, skipScroll: true, bumpNavSeq: false });
+    await loadVectorSpace({ history: "none", autoSelect: false });
+    let targetAtomId = null;
+    if (atomParam !== null && atomParam !== "") {
+      const parsedId = parseInt(atomParam, 10);
+      if (!Number.isNaN(parsedId)) targetAtomId = parsedId;
+    } else if (legacyNodeParam !== null && legacyNodeParam !== "") {
+      const idx = Math.max(0, parseInt(legacyNodeParam, 10) || 0);
       if (VEC_DATA && VEC_DATA.nodes && VEC_DATA.nodes[idx]) {
-        await selectVectorNode(VEC_DATA.nodes[idx].id, { pushHistory: false });
+        targetAtomId = VEC_DATA.nodes[idx].id;
       }
     }
+    if (targetAtomId === null && VEC_DATA && VEC_DATA.nodes && VEC_DATA.nodes.length) {
+      targetAtomId = VEC_DATA.nodes[0].id;
+    }
+    if (targetAtomId !== null) {
+      await selectVectorNode(targetAtomId, { pushHistory: false, history: "none" });
+    }
+    syncHistory("replace", "vectors", { vecBackIsBrowserPrev: false });
+  } else if (initialTab === "vault") {
+    const fileParam = params.get("file");
+    setTab("vault", { history: "none", skipAutoVaultLoad: true, skipScroll: true, bumpNavSeq: false });
+    await loadVaultFiles({ history: "none", initialFile: fileParam });
+    syncHistory("replace", "vault");
+  } else {
+    setTab(initialTab, { history: "replace", skipScroll: true, bumpNavSeq: false });
   }
 })();
 </script>
